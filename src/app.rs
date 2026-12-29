@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Area, Button, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
-    Label, LayerId, Margin, Order, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
-    TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel,
+    Label, LayerId, Margin, Order, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke,
+    StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel,
 };
 use image::RgbaImage;
 
@@ -19,7 +19,8 @@ use crate::annotate::{self, Annotation};
 use crate::capture::{self, Capture};
 use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT, MENU_SETTINGS};
 use crate::icons::{self, Icon};
-use crate::imgbb::{self, PreparedSummary, Stage, UploadEvent, UploadFailure, UploadJob, UploadSuccess};
+use crate::imgbb::{self, Stage, UploadEvent, UploadFailure, UploadJob};
+use crate::notify::{self, NotifyOutcome};
 use crate::qa::QaRuntime;
 use crate::secrets;
 use crate::selection::{self, Handle, SelRect};
@@ -31,7 +32,7 @@ const PAD: f32 = 6.0;
 const GAP: f32 = 4.0;
 const TOOLBAR_W: f32 = BTN + PAD * 2.0;
 const TOOLBAR_H: f32 = PAD * 2.0 + 8.0 * BTN + 8.0 * GAP + 1.0;
-const ACTIONBAR_W: f32 = PAD * 2.0 + 6.0 * BTN + 6.0 * GAP + 1.0;
+const ACTIONBAR_W: f32 = PAD * 2.0 + 5.0 * BTN + 5.0 * GAP + 1.0;
 const ACTIONBAR_H: f32 = BTN + PAD * 2.0;
 const CARD_W: f32 = 380.0;
 const EDGE: f32 = 8.0;
@@ -67,11 +68,22 @@ impl Tool {
 
     fn tooltip(self) -> &'static str {
         match self {
-            Tool::Pen => "Pencil",
-            Tool::Line => "Line",
-            Tool::Arrow => "Arrow",
-            Tool::Rect => "Rectangle",
-            Tool::Text => "Text",
+            Tool::Pen => "Pencil  (1)",
+            Tool::Line => "Line  (2)",
+            Tool::Arrow => "Arrow  (3)",
+            Tool::Rect => "Rectangle  (4)",
+            Tool::Text => "Text  (5)",
+        }
+    }
+
+    fn from_digit(key: Key) -> Option<Tool> {
+        match key {
+            Key::Num1 => Some(Tool::Pen),
+            Key::Num2 => Some(Tool::Line),
+            Key::Num3 => Some(Tool::Arrow),
+            Key::Num4 => Some(Tool::Rect),
+            Key::Num5 => Some(Tool::Text),
+            _ => None,
         }
     }
 }
@@ -97,7 +109,6 @@ enum UploadUi {
     Idle,
     Optimizing,
     Uploading { fraction: f32, sent: usize, total: usize },
-    Done(UploadSuccess),
     Failed(UploadFailure),
 }
 
@@ -137,7 +148,6 @@ enum Action {
     Copy,
     Upload,
     Save,
-    CopyLink,
     Close,
     RetryUpload,
     DismissError,
@@ -152,6 +162,8 @@ enum Action {
     RemoveKey,
     SetHotkey(String),
     SetTheme(String),
+    SetMagnifier(bool),
+    SetNotify(bool),
 }
 
 pub struct YoinkApp {
@@ -172,10 +184,11 @@ pub struct YoinkApp {
     text_rect: Option<Rect>,
     cursor: CursorIcon,
     api_key: Option<String>,
+    key_source: Option<String>,
     upload: UploadUi,
     upload_rx: Option<Receiver<UploadEvent>>,
     upload_cancel: Option<Arc<AtomicBool>>,
-    thumb_tex: Option<TextureHandle>,
+    coach_until: Option<Instant>,
     show_key_dialog: bool,
     settings_open: bool,
     settings: Settings,
@@ -197,10 +210,13 @@ impl YoinkApp {
         theme::apply(ctx);
         let settings = settings::load();
         let qa_mode = qa.is_some();
-        let api_key = if qa_mode {
-            std::env::var("YOINK_QA_API_KEY").ok()
+        let (api_key, key_source) = if qa_mode {
+            (std::env::var("YOINK_QA_API_KEY").ok(), None)
         } else {
-            secrets::load().map(|(k, _)| k)
+            match secrets::load() {
+                Some((k, backend)) => (Some(k), Some(backend.label().to_owned())),
+                None => (None, None),
+            }
         };
         let hooks = Some(Hooks::init(ctx, &settings.hotkey));
 
@@ -221,10 +237,11 @@ impl YoinkApp {
             text_rect: None,
             cursor: CursorIcon::Default,
             api_key,
+            key_source,
             upload: UploadUi::Idle,
             upload_rx: None,
             upload_cancel: None,
-            thumb_tex: None,
+            coach_until: None,
             show_key_dialog: false,
             settings_open: false,
             settings,
@@ -312,7 +329,7 @@ impl YoinkApp {
         }
         self.upload = UploadUi::Idle;
         self.upload_rx = None;
-        self.thumb_tex = None;
+        self.coach_until = None;
         self.pending_close = None;
         self.show_key_dialog = false;
         self.key_input.clear();
@@ -387,8 +404,7 @@ impl YoinkApp {
             UploadUi::Idle => 0.0,
             UploadUi::Optimizing => 76.0,
             UploadUi::Uploading { .. } => 96.0,
-            UploadUi::Done(_) => 126.0,
-            UploadUi::Failed(_) => 116.0,
+            UploadUi::Failed(_) => 124.0,
         }
     }
 
@@ -515,6 +531,19 @@ impl YoinkApp {
             self.redo();
             return;
         }
+        let digit = ctx.input(|i| {
+            [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+                .into_iter()
+                .find(|k| i.key_pressed(*k))
+                .and_then(Tool::from_digit)
+        });
+        if let Some(tool) = digit {
+            if self.selection.is_some() {
+                self.tool = Some(tool);
+                self.palette_open = false;
+            }
+            return;
+        }
         if self.selection.is_some() {
             if ctrl_c || enter {
                 self.copy_and_close(ctx);
@@ -527,6 +556,11 @@ impl YoinkApp {
     }
 
     fn handle_pointer(&mut self, ctx: &Context, geo: &Geo) {
+        if self.dialog_open() {
+            self.cursor = CursorIcon::Default;
+            self.hot_handle = None;
+            return;
+        }
         let Some(cap) = &self.capture else { return };
         let scale = cap.scale;
         let bounds_phys = Rect::from_min_size(Pos2::ZERO, Vec2::new(cap.width() as f32, cap.height() as f32));
@@ -570,7 +604,7 @@ impl YoinkApp {
                     self.hot_handle = Some(h);
                 } else if sel.contains(pos_phys) {
                     self.cursor = match self.tool {
-                        None => CursorIcon::Move,
+                        None => CursorIcon::Grab,
                         Some(Tool::Text) => CursorIcon::Text,
                         Some(_) => CursorIcon::Crosshair,
                     };
@@ -609,7 +643,7 @@ impl YoinkApp {
                         match self.tool {
                             None => {
                                 self.drag = Drag::Moving { start: clamped, orig: sel };
-                                self.cursor = CursorIcon::Move;
+                                self.cursor = CursorIcon::Grabbing;
                             }
                             Some(tool) => self.begin_tool(tool, clamped),
                         }
@@ -634,6 +668,7 @@ impl YoinkApp {
                     self.selection = Some(SelRect::from_points(start, clamped));
                 }
                 Drag::Moving { start, orig } => {
+                    self.cursor = CursorIcon::Grabbing;
                     let next = orig.translate(clamped - start, bounds_phys);
                     if let Some(old) = self.selection {
                         let d = Vec2::new(next.x0 - old.x0, next.y0 - old.y0);
@@ -661,6 +696,8 @@ impl YoinkApp {
                     if let Some(sel) = self.selection {
                         if sel.width_px() < 3 || sel.height_px() < 3 {
                             self.selection = None;
+                        } else if self.coach_until.is_none() && self.annotations.is_empty() {
+                            self.coach_until = Some(Instant::now() + Duration::from_millis(5200));
                         }
                     }
                     self.drag = Drag::None;
@@ -777,7 +814,6 @@ impl YoinkApp {
             c.store(true, Ordering::Relaxed);
         }
         self.upload_rx = None;
-        self.thumb_tex = None;
         if self.upload_busy() || matches!(self.upload, UploadUi::Failed(_)) {
             self.upload = UploadUi::Idle;
         }
@@ -861,6 +897,7 @@ impl YoinkApp {
             Ok(key) => match secrets::save(&key) {
                 Ok(backend) => {
                     self.api_key = Some(key);
+                    self.key_source = Some(backend.label().to_owned());
                     self.show_key_dialog = false;
                     self.key_input.clear();
                     self.key_error = None;
@@ -880,7 +917,7 @@ impl YoinkApp {
     }
 
     fn start_upload(&mut self, ctx: &Context) {
-        if matches!(self.upload, UploadUi::Optimizing | UploadUi::Uploading { .. }) || self.upload_rx.is_some() {
+        if self.upload_busy() || self.upload_rx.is_some() {
             return;
         }
         let Some(key) = self.api_key.clone() else {
@@ -890,12 +927,6 @@ impl YoinkApp {
         let Some(image) = self.export_image() else { return };
         let (_, compact) = local_timestamps();
         let cancel = Arc::new(AtomicBool::new(false));
-        let thumb = make_thumb(&image, 56);
-        self.thumb_tex = Some(ctx.load_texture(
-            "yoink-thumb",
-            egui::ColorImage::from_rgba_unmultiplied([thumb.width() as usize, thumb.height() as usize], thumb.as_raw()),
-            TextureOptions::LINEAR,
-        ));
         let job = UploadJob {
             image,
             api_key: key,
@@ -929,26 +960,14 @@ impl YoinkApp {
                     }
                 }
                 UploadEvent::Done(success) => {
-                    let copied = arboard::Clipboard::new()
-                        .and_then(|mut c| c.set_text(success.url.clone()))
-                        .is_ok();
-                    self.upload = UploadUi::Done(success);
                     self.upload_rx = None;
                     self.upload_cancel = None;
-                    if copied {
-                        self.toast = Some(Toast {
-                            text: "Link copied to clipboard".to_owned(),
-                            kind: ToastKind::Success,
-                            until: Instant::now() + Duration::from_millis(1600),
-                        });
-                    }
-                    ctx.request_repaint();
+                    self.finish_successful_upload(ctx, &success.url, success.prepared.bytes);
                 }
                 UploadEvent::Failed(failure) => {
                     self.upload_rx = None;
                     if failure.cancelled {
                         self.upload = UploadUi::Idle;
-                        self.thumb_tex = None;
                         continue;
                     }
                     if failure.invalid_key {
@@ -965,26 +984,68 @@ impl YoinkApp {
                 }
             }
         }
-        if matches!(self.upload, UploadUi::Optimizing | UploadUi::Uploading { .. }) {
+        if self.upload_busy() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 
-    fn copy_link(&mut self, ctx: &Context) {
-        if let UploadUi::Done(success) = &self.upload {
-            let url = success.url.clone();
-            match arboard::Clipboard::new().and_then(|mut c| c.set_text(url)) {
-                Ok(()) => {
-                    self.toast = Some(Toast {
-                        text: "Link copied to clipboard".to_owned(),
-                        kind: ToastKind::Success,
-                        until: Instant::now() + Duration::from_millis(1400),
-                    });
-                    ctx.request_repaint_after(Duration::from_millis(1400));
-                }
-                Err(e) => self.toast_error(ctx, format!("Clipboard failed: {e}")),
-            }
+    /// After imgbb accepts the image: copy the link, leave the snipping UI, and
+    /// (if enabled) announce it with a native Windows toast. Never panics and
+    /// never leaves the user without the link.
+    fn finish_successful_upload(&mut self, ctx: &Context, url: &str, bytes: usize) {
+        let copy_result = arboard::Clipboard::new().and_then(|mut c| c.set_text(url.to_owned()));
+        let copied = copy_result.is_ok();
+        if !copied {
+            let reason = copy_result.err().map(|e| e.to_string()).unwrap_or_default();
+            self.upload = UploadUi::Failed(UploadFailure {
+                message: format!("Uploaded, but the link couldn't be copied ({reason}). Copy it manually: {url}"),
+                invalid_key: false,
+                status: None,
+                cancelled: false,
+            });
+            return;
         }
+        let notify_enabled = self.settings.notify_on_upload;
+        let qa_mode = self.qa.is_some();
+        let outcome = if qa_mode {
+            // QA never pops real toasts on the user's desktop; record the decision instead.
+            let o = if notify_enabled {
+                NotifyOutcome::Shown
+            } else {
+                NotifyOutcome::SkippedBySetting
+            };
+            if notify_enabled {
+                let (title, body) = notify::toast_text(copied, url);
+                println!("YOINK_QA_NOTIFY {} title=\"{title}\" body={body}", o.label());
+            } else {
+                println!("YOINK_QA_NOTIFY {}", o.label());
+            }
+            o
+        } else {
+            let url_owned = url.to_owned();
+            std::thread::spawn(move || {
+                let outcome = notify::deliver(notify_enabled, copied, &url_owned, &notify::WindowsToast);
+                if let NotifyOutcome::Failed(e) = &outcome {
+                    eprintln!("yoink: toast notification failed: {e}");
+                }
+            });
+            if notify_enabled {
+                NotifyOutcome::Shown
+            } else {
+                NotifyOutcome::SkippedBySetting
+            }
+        };
+        println!(
+            "YOINK_QA_UPLOAD ok url={} bytes={} copied={} overlay_closed=true notify={}",
+            url,
+            bytes,
+            copied,
+            outcome.label()
+        );
+        if let Some(qa) = &mut self.qa {
+            qa.finish_at = Some(Instant::now());
+        }
+        self.close_overlay(ctx);
     }
 
     // -----------------------------------------------------------------------
@@ -1052,7 +1113,8 @@ impl YoinkApp {
 
             paint_size_badge(&painter, sel, sel_l, screen);
 
-            let show_mag = self.text.is_none()
+            let show_mag = self.settings.magnifier
+                && self.text.is_none()
                 && !self.palette_open
                 && !self.dialog_open()
                 && (self.qa_cursor.is_some()
@@ -1115,6 +1177,7 @@ impl YoinkApp {
                                 ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), Color32::from_white_alpha(18));
                             }
                             icons::paint_swatch(ui.painter(), rect, self.ink);
+                            let resp = if resp.hovered() { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
                             if resp.on_hover_text("Color").clicked() {
                                 actions.push(Action::TogglePalette);
                             }
@@ -1136,7 +1199,6 @@ impl YoinkApp {
         }
 
         if let Some(actionbar) = geo.actionbar {
-            let link_enabled = matches!(self.upload, UploadUi::Done(_));
             let busy = self.upload_busy();
             Area::new(Id::unique("yoink-actionbar"))
                 .order(Order::Foreground)
@@ -1153,9 +1215,6 @@ impl YoinkApp {
                             }
                             if icon_button(ui, Icon::Save, false, true, "Save as PNG  Ctrl+S").clicked() {
                                 actions.push(Action::Save);
-                            }
-                            if icon_button(ui, Icon::Link, false, link_enabled, "Copy link").clicked() {
-                                actions.push(Action::CopyLink);
                             }
                             let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, BTN), Sense::hover());
                             ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, DARK.border_emphasized));
@@ -1191,6 +1250,7 @@ impl YoinkApp {
                                     if self.ink == color {
                                         ui.painter().circle_stroke(c, 14.0, Stroke::new(2.0, DARK.text_accent));
                                     }
+                                    let resp = if resp.hovered() { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
                                     if resp.on_hover_text(name).clicked() {
                                         actions.push(Action::SetInk(color));
                                     }
@@ -1237,6 +1297,39 @@ impl YoinkApp {
                         self.commit_text();
                     }
                 }
+            }
+        }
+
+        // One-time coach hint right after the first selection of a session.
+        if let Some(until) = self.coach_until {
+            if Instant::now() < until && !self.dialog_open() && self.annotations.is_empty() {
+                let left = until.saturating_duration_since(Instant::now()).as_secs_f32();
+                let alpha = (left / 0.5).clamp(0.0, 1.0);
+                Area::new(Id::unique("yoink-coach"))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 24.0))
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x22, (0xF0 as f32 * alpha) as u8))
+                            .stroke(Stroke::new(1.0, DARK.border_emphasized))
+                            .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                            .shadow(theme::elevation::low_dark())
+                            .inner_margin(Margin::symmetric(14, 9))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Annotate with the tools on the right — or copy, save or upload below.")
+                                            .size(13.0)
+                                            .color(Color32::from_rgba_premultiplied(0xDF, 0xE2, 0xE5, (0xFF as f32 * alpha) as u8)),
+                                    );
+                                    ui.label(
+                                        RichText::new("1–5 pick tools · Enter copies · Esc cancels")
+                                            .size(12.0)
+                                            .color(Color32::from_rgba_premultiplied(0xB0, 0xB5, 0xBB, (0xFF as f32 * alpha) as u8)),
+                                    );
+                                });
+                            });
+                    });
             }
         }
 
@@ -1300,7 +1393,6 @@ impl YoinkApp {
 
     fn paint_card(&mut self, ctx: &Context, rect: Rect, elapsed: f32, actions: &mut Vec<Action>) {
         let state = self.upload.clone();
-        let thumb = self.thumb_tex.clone();
         Area::new(Id::unique("yoink-card"))
             .order(Order::Foreground)
             .fixed_pos(rect.min)
@@ -1369,87 +1461,6 @@ impl YoinkApp {
                             };
                             ui.label(RichText::new(detail).size(12.0).color(DARK.text_secondary));
                         }
-                        UploadUi::Done(success) => {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                                if let Some(tex) = &thumb {
-                                    let ts = tex.resolution_vec2();
-                                    let target_h = 58.0;
-                                    let w = (ts.x * target_h / ts.y.max(1.0)).clamp(40.0, 110.0);
-                                    let (r, _) = ui.allocate_exact_size(Vec2::new(w, target_h), Sense::hover());
-                                    ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(140));
-                                    ui.painter().image(tex.id(), r, UV_FULL, Color32::WHITE);
-                                    ui.painter().rect_stroke(
-                                        r,
-                                        CornerRadius::same(6),
-                                        Stroke::new(1.0, DARK.border_emphasized),
-                                        StrokeKind::Inside,
-                                    );
-                                }
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                        ui.painter().circle_filled(r.center(), 10.0, Color32::from_rgb(0x0B, 0x99, 0x1F));
-                                        icons::paint(ui.painter(), Icon::Check, r.shrink(4.0), Color32::WHITE);
-                                        ui.label(
-                                            RichText::new("Uploaded to imgbb")
-                                                .font(FontId::new(14.0, theme::semibold()))
-                                                .color(DARK.text_primary),
-                                        );
-                                    });
-                                    let mut meta = format!(
-                                        "{} · {}×{} · {:.1}s",
-                                        imgbb::format_bytes(success.prepared.bytes),
-                                        success.prepared.width,
-                                        success.prepared.height,
-                                        success.elapsed_ms as f32 / 1000.0
-                                    );
-                                    if success.prepared.original_bytes > success.prepared.bytes * 12 / 10 {
-                                        let saved = (1.0
-                                            - success.prepared.bytes as f32 / success.prepared.original_bytes as f32)
-                                            * 100.0;
-                                        meta.push_str(&format!(
-                                            " · {} → −{:.0}%",
-                                            imgbb::format_bytes(success.prepared.original_bytes),
-                                            saved
-                                        ));
-                                    }
-                                    ui.label(RichText::new(meta).size(12.0).color(DARK.text_secondary));
-                                });
-                            });
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                let link = ui.add(
-                                    Label::new(RichText::new(&success.url).size(12.5).color(DARK.text_accent))
-                                        .sense(Sense::click()),
-                                );
-                                if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    actions.push(Action::OpenUrl(success.viewer_url.clone()));
-                                }
-                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(r, CornerRadius::same(4), Color32::from_white_alpha(18));
-                                }
-                                icons::paint(
-                                    ui.painter(),
-                                    Icon::External,
-                                    r.shrink(2.0),
-                                    if resp.hovered() { DARK.text_accent } else { DARK.text_secondary },
-                                );
-                                if resp.on_hover_text("Open in browser").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    actions.push(Action::OpenUrl(success.viewer_url.clone()));
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("Link copied to clipboard")
-                                    .size(12.0)
-                                    .color(DARK.success_text),
-                            );
-                        }
                         UploadUi::Failed(failure) => {
                             ui.horizontal(|ui| {
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
@@ -1466,24 +1477,10 @@ impl YoinkApp {
                             ui.add(Label::new(RichText::new(&failure.message).size(12.5).color(DARK.error_text)));
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                let retry = ui.add(
-                                    Button::new(RichText::new("Try again").size(12.5).color(Color32::WHITE))
-                                        .fill(DARK.accent)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
-                                        .min_size(Vec2::new(92.0, 30.0)),
-                                );
-                                if retry.clicked() {
+                                if pal_button(ui, DARK, "Try again", true, true).clicked() {
                                     actions.push(Action::RetryUpload);
                                 }
-                                let dismiss = ui.add(
-                                    Button::new(RichText::new("Dismiss").size(12.5).color(DARK.text_secondary))
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::new(1.0, DARK.border_control))
-                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
-                                        .min_size(Vec2::new(78.0, 30.0)),
-                                );
-                                if dismiss.clicked() {
+                                if pal_button(ui, DARK, "Dismiss", false, true).clicked() {
                                     actions.push(Action::DismissError);
                                 }
                             });
@@ -1500,6 +1497,11 @@ impl YoinkApp {
         let hooks_err = self.hooks.as_ref().and_then(|h| h.last_error.clone());
         let registered = self.hooks.as_ref().map(|h| h.hotkeys.join(" + ")).unwrap_or_default();
         let has_key = self.api_key.is_some();
+        let key_source = self.key_source.clone();
+        let max_scroll = (ctx.content_rect().height() - 170.0).max(200.0);
+        let mut new_hotkey: Option<String> = None;
+        let mut new_theme: Option<String> = None;
+
         Area::new(Id::unique("yoink-settings-dialog"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1511,82 +1513,280 @@ impl YoinkApp {
                     .shadow(if light { theme::elevation::high_light() } else { theme::elevation::high_dark() })
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
-                        ui.set_width(468.0);
-                        ui.label(
-                            RichText::new("Settings")
-                                .font(FontId::new(theme::FS_H2, theme::semibold()))
-                                .color(pal.text_primary),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(r"Yoink lives in the system tray and saves these preferences to %APPDATA%\Yoink.")
-                                    .size(13.0)
+                        ui.set_width(536.0);
+
+                        // ---- Header -------------------------------------------------
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new("Settings")
+                                        .font(FontId::new(theme::FS_H2, theme::semibold()))
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new("How Yoink captures, uploads and looks.")
+                                        .size(13.0)
+                                        .color(pal.text_secondary),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if pal_icon_button(ui, pal, Icon::Close, "Close  Esc").clicked() {
+                                    actions.push(Action::CloseSettings);
+                                }
+                            });
+                        });
+                        ui.add_space(14.0);
+
+                        ScrollArea::vertical()
+                            .max_height(max_scroll)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+
+                                // ---- CAPTURE ------------------------------------------------
+                                section_label(ui, pal, "CAPTURE");
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Capture hotkey")
+                                        .font(FontId::new(14.0, theme::semibold()))
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new("Global shortcut that opens the capture overlay from anywhere.")
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                                let hotkey_opts: Vec<(String, &str)> = settings::HOTKEY_PRESETS
+                                    .iter()
+                                    .map(|(id, label)| ((*id).to_owned(), *label))
+                                    .collect();
+                                if let Some(picked) = segmented(ui, pal, &hotkey_opts, &self.settings.hotkey) {
+                                    new_hotkey = Some(picked);
+                                }
+                                ui.add_space(2.0);
+                                if !registered.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("Active now: {registered}"))
+                                            .size(12.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                }
+                                if let Some(err) = hooks_err {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("{err}. Pick a different hotkey."))
+                                                .size(12.0)
+                                                .color(pal.error_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else if registered.is_empty() {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new("No capture hotkey is active — use the tray icon, or pick another hotkey.")
+                                                .size(12.0)
+                                                .color(pal.error_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(10.0);
+
+                                // Pixel magnifier switch.
+                                let mut mag = self.settings.magnifier;
+                                setting_row(
+                                    ui,
+                                    404.0,
+                                    64.0,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Pixel magnifier")
+                                                .font(FontId::new(14.0, theme::semibold()))
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "Show a zoomed pixel lens with a crosshair while selecting and resizing.",
+                                                )
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                    |ui| {
+                                        toggle_switch(ui, pal, &mut mag);
+                                    },
+                                );
+                                if mag != self.settings.magnifier {
+                                    actions.push(Action::SetMagnifier(mag));
+                                }
+                                ui.add_space(8.0);
+                                divider(ui, pal);
+                                ui.add_space(10.0);
+
+                                // ---- UPLOAD -------------------------------------------------
+                                section_label(ui, pal, "UPLOAD");
+                                ui.add_space(4.0);
+                                let mut notify = self.settings.notify_on_upload;
+                                setting_row(
+                                    ui,
+                                    404.0,
+                                    64.0,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Show Windows notification after upload")
+                                                .font(FontId::new(14.0, theme::semibold()))
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "After a successful upload Yoink copies the link, closes the overlay and notifies you.",
+                                                )
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                    |ui| {
+                                        toggle_switch(ui, pal, &mut notify);
+                                    },
+                                );
+                                if notify != self.settings.notify_on_upload {
+                                    actions.push(Action::SetNotify(notify));
+                                }
+                                ui.add_space(10.0);
+
+                                // imgbb API key card.
+                                ui.label(
+                                    RichText::new("imgbb API key")
+                                        .font(FontId::new(14.0, theme::semibold()))
+                                        .color(pal.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                Frame::new()
+                                    .fill(pal.muted)
+                                    .stroke(Stroke::new(1.0, pal.border_emphasized))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                                            if has_key {
+                                                ui.painter().circle_filled(r.center(), 11.0, Color32::from_rgb(0x0B, 0x99, 0x1F));
+                                                icons::paint(ui.painter(), Icon::Check, r.shrink(5.0), Color32::WHITE);
+                                            } else {
+                                                ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.5, pal.border_control));
+                                                icons::paint(ui.painter(), Icon::Key, r.shrink(6.0), pal.text_secondary);
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                let title = if has_key {
+                                                    "Key saved".to_owned()
+                                                } else {
+                                                    "No key saved yet".to_owned()
+                                                };
+                                                ui.label(
+                                                    RichText::new(title)
+                                                        .font(FontId::new(13.5, theme::semibold()))
+                                                        .color(pal.text_primary),
+                                                );
+                                                let detail = if has_key {
+                                                    format!(
+                                                        "Stored in {}. Yoink asks only once.",
+                                                        key_source.clone().unwrap_or_else(|| "Windows Credential Manager".to_owned())
+                                                    )
+                                                } else {
+                                                    "Yoink asks for it on your first upload. Get one free at api.imgbb.com.".to_owned()
+                                                };
+                                                ui.add(Label::new(RichText::new(detail).size(12.0).color(pal.text_secondary)).wrap());
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if has_key {
+                                                    if pal_button(ui, pal, "Remove key", false, true).clicked() {
+                                                        actions.push(Action::RemoveKey);
+                                                    }
+                                                    if pal_button(ui, pal, "Replace key…", false, true).clicked() {
+                                                        actions.push(Action::ReplaceKey);
+                                                    }
+                                                } else if pal_button(ui, pal, "Add key…", true, true).clicked() {
+                                                    actions.push(Action::ReplaceKey);
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(10.0);
+                                divider(ui, pal);
+                                ui.add_space(10.0);
+
+                                // ---- APPEARANCE ---------------------------------------------
+                                section_label(ui, pal, "APPEARANCE");
+                                ui.add_space(4.0);
+                                let theme_opts: Vec<(String, &str)> = settings::THEME_PRESETS
+                                    .iter()
+                                    .map(|(id, label)| ((*id).to_owned(), *label))
+                                    .collect();
+                                setting_row(
+                                    ui,
+                                    250.0,
+                                    236.0,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Theme")
+                                                .font(FontId::new(14.0, theme::semibold()))
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "Dialogs follow this setting. The capture overlay stays dark for legibility.",
+                                                )
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                    |ui| {
+                                        if let Some(picked) = segmented(ui, pal, &theme_opts, &self.settings.theme) {
+                                            new_theme = Some(picked);
+                                        }
+                                    },
+                                );
+                                ui.add_space(8.0);
+                            });
+
+                        ui.add_space(12.0);
+                        divider(ui, pal);
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Changes apply immediately.")
+                                    .size(12.0)
                                     .color(pal.text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(18.0);
-
-                        section_label(ui, pal, "Capture hotkey");
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            for (id, label) in settings::HOTKEY_PRESETS {
-                                if pal_chip(ui, pal, label, self.settings.hotkey == id).clicked() {
-                                    actions.push(Action::SetHotkey(id.to_owned()));
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pal_button(ui, pal, "Done", true, true).clicked() {
+                                    actions.push(Action::CloseSettings);
                                 }
-                            }
-                        });
-                        ui.add_space(6.0);
-                        let (status, status_color) = if let Some(err) = hooks_err {
-                            (format!("{err}. Another app or Windows may already own that key."), pal.error_text)
-                        } else if registered.is_empty() {
-                            ("No capture hotkey is active — use the tray icon instead.".to_owned(), pal.error_text)
-                        } else {
-                            (format!("Active: {registered}"), pal.text_secondary)
-                        };
-                        ui.add(Label::new(RichText::new(status).size(12.0).color(status_color)).wrap());
-                        ui.add_space(18.0);
-
-                        section_label(ui, pal, "imgbb API key");
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(if has_key {
-                                "A key is saved. New uploads use it right away."
-                            } else {
-                                "No key saved yet — Yoink asks for one on your first upload."
-                            })
-                            .size(13.0)
-                            .color(pal.text_primary),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if pal_button(ui, pal, "Replace key…", false, true).clicked() {
-                                actions.push(Action::ReplaceKey);
-                            }
-                            if pal_button(ui, pal, "Remove key", false, has_key).clicked() {
-                                actions.push(Action::RemoveKey);
-                            }
-                        });
-                        ui.add_space(18.0);
-
-                        section_label(ui, pal, "Appearance");
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            for (id, label) in settings::THEME_PRESETS {
-                                if pal_chip(ui, pal, label, self.settings.theme == id).clicked() {
-                                    actions.push(Action::SetTheme(id.to_owned()));
-                                }
-                            }
-                        });
-                        ui.add_space(20.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if pal_button(ui, pal, "Done", true, true).clicked() {
-                                actions.push(Action::CloseSettings);
-                            }
+                            });
                         });
                     });
             });
+
+        if let Some(id) = new_hotkey {
+            actions.push(Action::SetHotkey(id));
+        }
+        if let Some(id) = new_theme {
+            actions.push(Action::SetTheme(id));
+        }
     }
 
     fn paint_key_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1739,7 +1939,6 @@ impl YoinkApp {
                 Action::Copy => self.copy_and_close(ctx),
                 Action::Upload => self.start_upload(ctx),
                 Action::Save => self.save_dialog(ctx),
-                Action::CopyLink => self.copy_link(ctx),
                 Action::Close => self.close_overlay(ctx),
                 Action::RetryUpload => self.start_upload(ctx),
                 Action::DismissError => self.upload = UploadUi::Idle,
@@ -1773,6 +1972,7 @@ impl YoinkApp {
                 }
                 Action::RemoveKey => {
                     self.api_key = None;
+                    self.key_source = None;
                     let _ = secrets::delete();
                     self.toast = Some(Toast {
                         text: "Saved imgbb key removed".to_owned(),
@@ -1790,6 +1990,14 @@ impl YoinkApp {
                 }
                 Action::SetTheme(id) => {
                     self.settings.theme = id.clone();
+                    let _ = settings::save(&self.settings);
+                }
+                Action::SetMagnifier(on) => {
+                    self.settings.magnifier = on;
+                    let _ = settings::save(&self.settings);
+                }
+                Action::SetNotify(on) => {
+                    self.settings.notify_on_upload = on;
                     let _ = settings::save(&self.settings);
                 }
             }
@@ -1815,6 +2023,7 @@ impl YoinkApp {
                 }
                 MENU_FORGET_KEY => {
                     self.api_key = None;
+                    self.key_source = None;
                     let _ = secrets::delete();
                 }
                 MENU_QUIT => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -1830,7 +2039,7 @@ impl YoinkApp {
     // QA scenes
     // -----------------------------------------------------------------------
 
-    fn apply_qa_scene(&mut self, ctx: &Context, scene: &str) {
+    fn apply_qa_scene(&mut self, _ctx: &Context, scene: &str) {
         let Some(cap) = &self.capture else { return };
         let scale = cap.scale;
         let (w, h) = (cap.width() as f32, cap.height() as f32);
@@ -1851,6 +2060,14 @@ impl YoinkApp {
                 self.selection = None;
             }
             "select" => {
+                // Default UX: crosshair + size badge, no magnifier lens.
+                self.selection = Some(sel);
+                self.tool = None;
+                self.qa_cursor = Some(Pos2::new(sel.x0 + 322.0 * scale, sel.y0 + 148.0 * scale));
+            }
+            "magnifier" => {
+                // Same frame with the Settings > Pixel magnifier toggle on.
+                self.settings.magnifier = true;
                 self.selection = Some(sel);
                 self.tool = None;
                 self.qa_cursor = Some(Pos2::new(sel.x0 + 322.0 * scale, sel.y0 + 148.0 * scale));
@@ -1860,6 +2077,11 @@ impl YoinkApp {
                 paint_scene(self);
                 self.palette_open = true;
             }
+            "coach" => {
+                self.selection = Some(sel);
+                self.tool = None;
+                self.coach_until = Some(Instant::now() + Duration::from_secs(30));
+            }
             "optimizing" => {
                 paint_scene(self);
                 self.upload = UploadUi::Optimizing;
@@ -1867,35 +2089,6 @@ impl YoinkApp {
             "uploading" => {
                 paint_scene(self);
                 self.upload = UploadUi::Uploading { fraction: 0.62, sent: 486_000, total: 784_000 };
-            }
-            "uploaded" => {
-                paint_scene(self);
-                if let Some(img) = self.export_image() {
-                    let thumb = make_thumb(&img, 56);
-                    self.thumb_tex = Some(ctx.load_texture(
-                        "yoink-thumb",
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [thumb.width() as usize, thumb.height() as usize],
-                            thumb.as_raw(),
-                        ),
-                        TextureOptions::LINEAR,
-                    ));
-                }
-                self.upload = UploadUi::Done(UploadSuccess {
-                    url: "https://i.ibb.co/7kQ2mXy/yoink-capture.png".to_owned(),
-                    viewer_url: "https://ibb.co/7kQ2mXy".to_owned(),
-                    delete_url: Some("https://ibb.co/delete/7kQ2mXy".to_owned()),
-                    prepared: PreparedSummary {
-                        bytes: 312_400,
-                        original_bytes: 2_180_000,
-                        width: sel.width_px(),
-                        height: sel.height_px(),
-                        mime: "image/jpeg",
-                        quality: Some(92),
-                        notes: vec![],
-                    },
-                    elapsed_ms: 1240,
-                });
             }
             "apikey" => {
                 paint_scene(self);
@@ -1921,12 +2114,16 @@ impl YoinkApp {
                 });
             }
             "settings" => {
+                // Dark dialog with the default toggles: magnifier off, notification on.
                 paint_scene(self);
                 self.settings_open = true;
             }
             "settings-light" => {
+                // Light dialog showing the flipped toggles: magnifier on, notification off.
                 paint_scene(self);
                 self.settings.theme = "light".to_owned();
+                self.settings.magnifier = true;
+                self.settings.notify_on_upload = false;
                 self.settings_open = true;
             }
             "textedit" => {
@@ -1938,6 +2135,10 @@ impl YoinkApp {
                     size: 22.0 * scale,
                     focus: false,
                 });
+            }
+            "postupload" => {
+                // Painted first, then the QA driver closes the overlay like a finished upload.
+                paint_scene(self);
             }
             _ => paint_scene(self),
         }
@@ -2046,15 +2247,6 @@ fn upload_button(ui: &mut Ui, busy: bool, elapsed: f32) -> Response {
     }
 }
 
-fn make_thumb(img: &RgbaImage, height: u32) -> RgbaImage {
-    let (w, h) = img.dimensions();
-    if h <= height || h == 0 {
-        return img.clone();
-    }
-    let nw = ((w as f32 * height as f32 / h as f32).round() as u32).max(1);
-    image::imageops::resize(img, nw, height, image::imageops::FilterType::Triangle)
-}
-
 fn link_button(ui: &mut Ui, label: &str) -> Response {
     let r = ui.add(
         Button::new(RichText::new(label).size(12.5).color(DARK.text_accent))
@@ -2077,22 +2269,141 @@ fn section_label(ui: &mut Ui, pal: theme::Palette, text: &str) {
     );
 }
 
-fn pal_chip(ui: &mut Ui, pal: theme::Palette, label: &str, selected: bool) -> Response {
-    let btn = Button::new(
-        RichText::new(label)
-            .size(13.0)
-            .color(if selected { pal.text_accent } else { pal.text_primary }),
-    )
-    .fill(if selected { pal.accent_muted } else { Color32::TRANSPARENT })
-    .stroke(Stroke::new(1.0, if selected { pal.accent } else { pal.border_control }))
-    .corner_radius(CornerRadius::same(17))
-    .min_size(Vec2::new(0.0, 34.0));
-    let r = ui.add(btn);
-    if r.hovered() {
-        r.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        r
+fn setting_row(
+    ui: &mut Ui,
+    left_w: f32,
+    right_w: f32,
+    labels: impl FnOnce(&mut Ui),
+    control: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(left_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            labels(ui);
+        });
+        ui.vertical(|ui| {
+            ui.set_width(right_w);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| control(ui));
+        });
+    });
+}
+
+fn divider(ui: &mut Ui, pal: theme::Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, pal.border_emphasized));
+}
+
+/// Astryx focus ring: 2px accent stroke offset 3px outside the control.
+fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: u8, color: Color32) {
+    painter.rect_stroke(
+        rect.expand(3.0),
+        CornerRadius::same(radius.saturating_add(3)),
+        Stroke::new(2.0, color),
+        StrokeKind::Middle,
+    );
+}
+
+fn pal_icon_button(ui: &mut Ui, pal: theme::Palette, icon: Icon, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), pal.muted);
     }
+    icons::paint(
+        ui.painter(),
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        if hovered { pal.text_primary } else { pal.text_secondary },
+    );
+    if resp.has_focus() {
+        paint_focus_ring(ui.painter(), rect, theme::radius::ELEMENT, pal.accent);
+    }
+    let resp = resp.on_hover_text(tooltip);
+    if hovered {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Astryx-style switch. Click or Space toggles it; `Response::changed()` reports the flip.
+fn toggle_switch(ui: &mut Ui, pal: theme::Palette, on: &mut bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
+    let id = ui.scope_id().with(("yoink-toggle", rect.min.x as i32, rect.min.y as i32));
+    let t = ui.ctx().animate_bool_responsive(id, *on);
+    let hovered = resp.hovered();
+    let track = if *on {
+        pal.accent
+    } else if hovered {
+        pal.border_emphasized
+    } else {
+        pal.border_control
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(12), track);
+    let kx = rect.left() + 12.0 + (rect.width() - 24.0) * t;
+    let knob = Pos2::new(kx, rect.center().y);
+    ui.painter().circle_filled(knob, 9.0, Color32::WHITE);
+    ui.painter().circle_stroke(knob, 9.0, Stroke::new(1.0, Color32::from_black_alpha(28)));
+    if resp.has_focus() {
+        paint_focus_ring(ui.painter(), rect, 12, pal.accent);
+    }
+    let mut resp = resp;
+    if hovered {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let activated = resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Space)));
+    if activated {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.on_hover_text(if *on { "On" } else { "Off" })
+}
+
+/// Segmented control: returns the newly picked value, if any.
+fn segmented<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    pal: theme::Palette,
+    options: &[(T, &str)],
+    current: &T,
+) -> Option<T> {
+    let mut picked = None;
+    Frame::new()
+        .fill(pal.muted)
+        .stroke(Stroke::new(1.0, pal.border_emphasized))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+            let rtl = ui.layout().prefer_right_to_left();
+            ui.horizontal(|ui| {
+                let mut ordered: Vec<&(T, &str)> = options.iter().collect();
+                if rtl {
+                    ordered.reverse();
+                }
+                for (value, label) in ordered {
+                    let selected = value == current;
+                    let btn = Button::new(
+                        RichText::new(*label)
+                            .size(12.5)
+                            .color(if selected { pal.text_accent } else { pal.text_secondary }),
+                    )
+                    .fill(if selected { pal.surface } else { Color32::TRANSPARENT })
+                    .stroke(if selected { Stroke::new(1.0, pal.accent) } else { Stroke::NONE })
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(0.0, 28.0));
+                    let r = ui.add(btn);
+                    if r.has_focus() {
+                        paint_focus_ring(ui.painter(), r.rect, 8, pal.accent);
+                    }
+                    let r = if r.hovered() { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
+                    if r.clicked() {
+                        picked = Some(value.clone());
+                    }
+                }
+            });
+        });
+    picked
 }
 
 fn pal_button(ui: &mut Ui, pal: theme::Palette, label: &str, primary: bool, enabled: bool) -> Response {
@@ -2109,6 +2420,9 @@ fn pal_button(ui: &mut Ui, pal: theme::Palette, label: &str, primary: bool, enab
         .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
         .min_size(Vec2::new(0.0, 36.0));
     let r = ui.add_enabled(enabled, btn);
+    if r.has_focus() {
+        paint_focus_ring(ui.painter(), r.rect, theme::radius::ELEMENT, pal.accent);
+    }
     if r.hovered() && enabled {
         r.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -2328,6 +2642,17 @@ impl eframe::App for YoinkApp {
                 ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
         }
+        if let Some(until) = self.coach_until {
+            if Instant::now() >= until {
+                self.coach_until = None;
+            } else {
+                ctx.request_repaint_after(
+                    until.saturating_duration_since(Instant::now()).min(Duration::from_millis(80)),
+                );
+            }
+        }
+        self.drive_qa(ctx);
+
         if self.capture.is_none() {
             if self.notice.is_none() && !self.idle_hidden {
                 // eframe shows the window while creating the viewport; hide it again
@@ -2347,52 +2672,16 @@ impl eframe::App for YoinkApp {
             self.handle_keys(&ctx, &geo);
             self.handle_pointer(&ctx, &geo);
             self.paint_canvas(&ctx, screen, &geo);
+            // Canvas cursor first; hover cursors set by chrome widgets win afterwards.
+            if self.text.is_none() {
+                ctx.set_cursor_icon(self.cursor);
+            }
             self.paint_chrome(&ctx, &geo, screen);
-            ctx.set_cursor_icon(self.cursor);
         } else if self.notice.is_some() {
             self.paint_notice(ui, &ctx);
             ctx.set_cursor_icon(CursorIcon::Default);
         } else {
             self.cursor = CursorIcon::Default;
-        }
-
-        if self.qa.is_some() {
-            let frames = self.qa.as_ref().map(|q| q.frames).unwrap_or(0);
-            let autoupload = self.qa.as_ref().map(|q| q.autoupload).unwrap_or(false);
-            let triggered = self.qa.as_ref().map(|q| q.triggered_upload).unwrap_or(false);
-            if autoupload && !triggered && frames >= 6 {
-                if let Some(qa) = &mut self.qa {
-                    qa.triggered_upload = true;
-                }
-                self.start_upload(&ctx);
-            }
-            let busy = self.upload_busy() || self.upload_rx.is_some();
-            if autoupload && triggered && !busy {
-                let need_log = self.qa.as_ref().map(|q| q.done_at.is_none()).unwrap_or(false);
-                if need_log {
-                    if let Some(qa) = &mut self.qa {
-                        qa.done_at = Some(Instant::now());
-                    }
-                    match &self.upload {
-                        UploadUi::Done(s) => println!(
-                            "YOINK_QA_UPLOAD ok url={} bytes={} original={} w={} h={} mime={}",
-                            s.url, s.prepared.bytes, s.prepared.original_bytes, s.prepared.width, s.prepared.height, s.prepared.mime
-                        ),
-                        UploadUi::Failed(f) => println!("YOINK_QA_UPLOAD failed message={}", f.message),
-                        _ => println!("YOINK_QA_UPLOAD idle"),
-                    }
-                }
-            }
-            let settled = self
-                .qa
-                .as_ref()
-                .and_then(|q| q.done_at)
-                .map(|t| t.elapsed() >= Duration::from_millis(500))
-                .unwrap_or(true);
-            let ready = (!autoupload || (triggered && !busy)) && settled;
-            if let Some(qa) = &mut self.qa {
-                qa.tick(&ctx, ready);
-            }
         }
     }
 
@@ -2402,6 +2691,70 @@ impl eframe::App for YoinkApp {
 }
 
 impl YoinkApp {
+    /// Advances a scripted QA scene (frames, autoupload / autofinish, capture & exit).
+    fn drive_qa(&mut self, ctx: &Context) {
+        if self.qa.is_none() {
+            return;
+        }
+        let (autoupload, autofinish, triggered, frames, started_ms) = {
+            let q = self.qa.as_ref().unwrap();
+            (q.autoupload, q.autofinish, q.triggered, q.frames, q.started.elapsed().as_millis())
+        };
+        if let Some(qa) = &mut self.qa {
+            qa.frames += 1;
+        }
+        ctx.request_repaint_after(Duration::from_millis(40));
+        if autoupload && !triggered && frames >= 6 && self.capture.is_some() {
+            if let Some(qa) = &mut self.qa {
+                qa.triggered = true;
+            }
+            self.start_upload(ctx);
+        }
+        if autofinish && !triggered && started_ms >= 900 {
+            if let Some(qa) = &mut self.qa {
+                qa.triggered = true;
+            }
+            self.simulate_finish_after_upload(ctx);
+        }
+        let overlay_present = self.capture.is_some();
+        let ready = self.qa.as_ref().map(|q| q.ready(overlay_present)).unwrap_or(false);
+        if ready {
+            if let Some(qa) = &mut self.qa {
+                qa.capture_and_finish(ctx);
+            }
+        }
+    }
+
+    /// QA: mimic a finished upload (copy the link, close the overlay, record the toast decision).
+    fn simulate_finish_after_upload(&mut self, ctx: &Context) {
+        let url = "https://i.ibb.co/7kQ2mXy/yoink-capture.png";
+        let copied = arboard::Clipboard::new()
+            .and_then(|mut c| c.set_text(url.to_owned()))
+            .is_ok();
+        let notify_enabled = self.settings.notify_on_upload;
+        let outcome = if notify_enabled {
+            NotifyOutcome::Shown
+        } else {
+            NotifyOutcome::SkippedBySetting
+        };
+        if notify_enabled {
+            let (title, body) = notify::toast_text(copied, url);
+            println!("YOINK_QA_NOTIFY {} title=\"{title}\" body={body}", outcome.label());
+        } else {
+            println!("YOINK_QA_NOTIFY {}", outcome.label());
+        }
+        println!(
+            "YOINK_QA_UPLOAD simulated url={} copied={} overlay_closed=true notify={}",
+            url,
+            copied,
+            outcome.label()
+        );
+        if let Some(qa) = &mut self.qa {
+            qa.finish_at = Some(Instant::now());
+        }
+        self.close_overlay(ctx);
+    }
+
     fn paint_notice(&mut self, ui: &mut Ui, ctx: &Context) {
         let mut close = false;
         let msg = self.notice.clone().unwrap_or_default();

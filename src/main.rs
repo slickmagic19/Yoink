@@ -6,6 +6,7 @@ mod capture;
 mod hotkey;
 mod icons;
 mod imgbb;
+mod notify;
 mod qa;
 mod secrets;
 mod selection;

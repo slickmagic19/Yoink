@@ -116,7 +116,14 @@ impl Hooks {
                     self.registered.push(hk);
                     self.hotkeys.push(label);
                 }
-                Err(e) => failures.push(format!("{label}: {e}")),
+                Err(e) => {
+                    let text = e.to_string();
+                    if text.to_ascii_lowercase().contains("already") {
+                        failures.push(format!("{label} (already in use by another app)"));
+                    } else {
+                        failures.push(format!("{label} ({text})"));
+                    }
+                }
             }
         }
         if let Some(t) = &self.tray {

@@ -16,7 +16,7 @@ use crate::annotate::{self, Annotation};
 use crate::capture;
 use crate::imgbb::{self, UploadEvent, UploadJob};
 use crate::selection::SelRect;
-use crate::{qa, secrets, settings};
+use crate::{notify, qa, secrets, settings};
 
 const MOCK_KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -300,14 +300,65 @@ pub fn run(out_dir: &Path) -> i32 {
         Err(e) => ok &= step(&mut lines, false, format!("secrets: {e}")),
     }
 
-    // 7. Settings serialization roundtrip.
-    let s0 = settings::Settings::default();
+    // 7. Settings defaults + toggles roundtrip.
+    let mut s0 = settings::Settings::default();
+    let defaults_ok = !s0.magnifier && s0.notify_on_upload;
+    s0.magnifier = true;
+    s0.notify_on_upload = false;
     let s1: Result<settings::Settings, _> = serde_json::from_str(&serde_json::to_string(&s0).unwrap_or_default());
     ok &= step(
         &mut lines,
-        s1.as_ref().map(|v| v == &s0).unwrap_or(false),
-        format!("settings: default roundtrip (hotkey={}, theme={})", s0.hotkey, s0.theme),
+        defaults_ok && s1.as_ref().map(|v| v == &s0).unwrap_or(false),
+        format!(
+            "settings: defaults (magnifier off, notify on) + toggles roundtrip (hotkey={}, theme={})",
+            s0.hotkey, s0.theme
+        ),
     );
+
+    // 8. Post-upload notification: decision logic through a mocked toast backend.
+    struct Recorder {
+        calls: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    impl crate::notify::ToastBackend for Recorder {
+        fn show(&self, title: &str, body: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push((title.to_owned(), body.to_owned()));
+            Ok(())
+        }
+    }
+    let rec = Recorder { calls: std::sync::Mutex::new(Vec::new()) };
+    let demo_url = "https://i.ibb.co/demo/yoink-selftest.png";
+    let shown = notify::deliver(true, true, demo_url, &rec);
+    let skipped = notify::deliver(false, true, demo_url, &rec);
+    let calls = rec.calls.lock().unwrap().clone();
+    let notify_ok = shown == notify::NotifyOutcome::Shown
+        && skipped == notify::NotifyOutcome::SkippedBySetting
+        && calls.len() == 1
+        && calls[0].0 == "Link copied to clipboard"
+        && calls[0].1 == demo_url;
+    ok &= step(
+        &mut lines,
+        notify_ok,
+        format!(
+            "notify(mock): enabled → {} (title=\"{}\" body={}) · disabled → {} · backend calls={}",
+            shown.label(),
+            calls.first().map(|c| c.0.as_str()).unwrap_or("-"),
+            demo_url,
+            skipped.label(),
+            calls.len()
+        ),
+    );
+
+    // 9. Real WinRT toast (best effort, one toast; suppressed sessions are not a failure).
+    match notify::show_windows_toast("Yoink self-test", demo_url) {
+        Ok(()) => {
+            ok &= step(&mut lines, true, "notify(real): Windows toast API accepted the notification".to_owned());
+        }
+        Err(e) => {
+            let msg = format!("[INFO] notify(real): Windows toast unavailable in this session ({e}); upload flow still copies + closes");
+            println!("{msg}");
+            lines.push(msg);
+        }
+    }
 
     // 8. Fixture sanity for QA scenes.
     let fixture = qa::fixture_desktop(640, 400);

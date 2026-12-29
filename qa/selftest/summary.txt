@@ -1,14 +1,16 @@
 Yoink selftest 0.1.0
 result: PASS
-elapsed: 891 ms
+elapsed: 965 ms
 
 [PASS] capture: live 1280x800 px, scale 1.00, 1 monitor(s)
 [PASS] export: rendered selection 612x271 → qa/selftest\export.png (saved)
-[PASS] compress(export): 61 KB → 61 KB (image/png), 612×271
-[PASS] compress(noisy 1400×900, limit 1.5 MB): 4.1 MB → 1.3 MB (image/jpeg qSome(65)) at 1400×900 in 745 ms; ladder: PNG was 4.1 MB (limit 1.4 MB) — optimizing | JPEG q65 at 1400×900
+[PASS] compress(export): 57 KB → 57 KB (image/png), 612×271
+[PASS] compress(noisy 1400×900, limit 1.5 MB): 4.1 MB → 1.3 MB (image/jpeg qSome(65)) at 1400×900 in 779 ms; ladder: PNG was 4.1 MB (limit 1.4 MB) — optimizing | JPEG q65 at 1400×900
 [PASS] all payloads are under imgbb's 32 MB limit (32.0 MB)
-[PASS] upload(mock): http://127.0.0.1:58891/1/upload → https://i.ibb.co/selftest/yoink-selftest.png · 6 progress events · request body 86 KB · elapsed 12 ms
+[PASS] upload(mock): http://127.0.0.1:9822/1/upload → https://i.ibb.co/selftest/yoink-selftest.png · 6 progress events · request body 81 KB · elapsed 12 ms
 [PASS] cancel: a pre-cancelled upload stops without sending
 [PASS] secrets: Windows Credential Manager roundtrip ok; DPAPI file roundtrip ok (no plaintext at rest)
-[PASS] settings: default roundtrip (hotkey=prtsc, theme=system)
+[PASS] settings: defaults (magnifier off, notify on) + toggles roundtrip (hotkey=prtsc, theme=system)
+[PASS] notify(mock): enabled → shown (title="Link copied to clipboard" body=https://i.ibb.co/demo/yoink-selftest.png) · disabled → skipped-by-setting · backend calls=1
+[PASS] notify(real): Windows toast API accepted the notification
 [PASS] fixture: 640×400 desktop generated

@@ -19,9 +19,13 @@ pub struct QaRuntime {
     pub scene: String,
     pub out_dir: PathBuf,
     pub live: bool,
+    /// Drive a real upload through the local mock as soon as the scene is painted.
     pub autoupload: bool,
-    pub triggered_upload: bool,
-    pub done_at: Option<Instant>,
+    /// Simulate the post-upload finish (scene `postupload`).
+    pub autofinish: bool,
+    pub triggered: bool,
+    /// When the overlay was closed by a finished upload (QA then captures the desktop).
+    pub finish_at: Option<Instant>,
     pub started: Instant,
     pub frames: u32,
     pub done: bool,
@@ -42,13 +46,15 @@ impl QaRuntime {
         let autoupload = std::env::var("YOINK_QA_AUTOUPLOAD")
             .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let autofinish = scene == "postupload";
         Some(Self {
             scene,
             out_dir,
             live,
             autoupload,
-            triggered_upload: false,
-            done_at: None,
+            autofinish,
+            triggered: false,
+            finish_at: None,
             started: Instant::now(),
             frames: 0,
             done: false,
@@ -83,13 +89,20 @@ impl QaRuntime {
         })
     }
 
-    pub fn tick(&mut self, ctx: &Context, ready: bool) {
-        if self.done {
-            return;
+    /// Whether the scripted scene is ready to be screenshotted yet.
+    pub fn ready(&self, overlay_present: bool) -> bool {
+        if self.autoupload || self.autofinish {
+            self.finish_at
+                .map(|t| t.elapsed() >= Duration::from_millis(900))
+                .unwrap_or(false)
+        } else {
+            overlay_present && self.frames >= 12 && self.started.elapsed() >= Duration::from_millis(1600)
         }
-        self.frames += 1;
-        ctx.request_repaint_after(Duration::from_millis(50));
-        if !ready || self.frames < 12 || self.started.elapsed() < Duration::from_millis(1600) {
+    }
+
+    /// Grabs the physical monitor (the scene or the post-upload desktop), saves it, and exits.
+    pub fn capture_and_finish(&mut self, ctx: &Context) {
+        if self.done {
             return;
         }
         self.done = true;

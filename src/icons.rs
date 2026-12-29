@@ -17,13 +17,12 @@ pub enum Icon {
     Copy,
     Upload,
     Save,
-    Link,
     Close,
     Check,
     Warn,
-    External,
     Redo,
     Settings,
+    Key,
 }
 
 fn grid(rect: Rect) -> impl Fn(f32, f32) -> Pos2 {
@@ -46,25 +45,6 @@ fn poly(p: &Painter, pts: Vec<Pos2>, w: f32, color: Color32, closed: bool) {
     } else {
         p.add(Shape::line(pts, Stroke::new(w, color)));
     }
-}
-
-fn capsule_outline(c: Pos2, half_len: f32, radius: f32, angle: f32) -> Vec<Pos2> {
-    let dir = Vec2::new(angle.cos(), angle.sin());
-    let nrm = Vec2::new(-dir.y, dir.x);
-    let mut pts = Vec::new();
-    let steps = 9;
-    // cap around c + dir*half_len: from +nrm through dir to -nrm
-    for i in 0..=steps {
-        let a = PI * (i as f32 / steps as f32) - PI * 0.5;
-        pts.push(c + dir * half_len + (nrm * a.cos() + dir * a.sin()) * radius);
-    }
-    // cap around c - dir*half_len: from -nrm through -dir to +nrm
-    for i in 0..=steps {
-        let a = PI * (i as f32 / steps as f32) + PI * 0.5;
-        pts.push(c - dir * half_len + (nrm * a.cos() + dir * a.sin()) * radius);
-    }
-    pts.push(pts[0]);
-    pts
 }
 
 pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
@@ -139,16 +119,6 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             let label = Rect::from_min_max(m(7.8, 13.4), m(16.2, 19.6));
             p.rect_stroke(label, 1.6, Stroke::new(w * 0.9, color), eframe::egui::StrokeKind::Middle);
         }
-        Icon::Link => {
-            let s = rect.width().min(rect.height()) / 24.0;
-            let a = m(8.7, 15.3);
-            let b = m(15.3, 8.7);
-            let angle = -PI * 0.25;
-            let pts_a: Vec<Pos2> = capsule_outline(a, 2.4 * s, 3.7 * s, angle);
-            let pts_b: Vec<Pos2> = capsule_outline(b, 2.4 * s, 3.7 * s, angle);
-            poly(p, pts_a, w, color, false);
-            poly(p, pts_b, w, color, false);
-        }
         Icon::Close => {
             poly(p, vec![m(6.0, 6.0), m(18.0, 18.0)], w * 1.1, color, false);
             poly(p, vec![m(18.0, 6.0), m(6.0, 18.0)], w * 1.1, color, false);
@@ -161,11 +131,6 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             poly(p, vec![m(12.0, 9.8), m(12.0, 14.4)], w, color, false);
             p.circle_filled(m(12.0, 17.0), w * 0.62, color);
         }
-        Icon::External => {
-            poly(p, vec![m(9.4, 5.0), m(5.0, 5.0), m(5.0, 19.0), m(19.0, 19.0), m(19.0, 14.6)], w, color, false);
-            poly(p, vec![m(11.4, 12.6), m(18.8, 5.2)], w, color, false);
-            poly(p, vec![m(13.2, 5.0), m(19.0, 5.0), m(19.0, 10.8)], w, color, false);
-        }
         Icon::Redo => {
             // Mirror of the undo glyph: head on the left pointing right, tail curving down the left.
             let mut pts = vec![m(20.2, 8.8)];
@@ -177,6 +142,14 @@ pub fn paint(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             pts.push(m(13.0, 19.6));
             poly(p, pts, w, color, false);
             poly(p, vec![m(15.4, 3.8), m(20.2, 8.8), m(15.4, 13.8)], w, color, false);
+        }
+        Icon::Key => {
+            let c = m(8.0, 12.0);
+            let s = rect.width().min(rect.height()) / 24.0;
+            p.circle_stroke(c, 3.7 * s, Stroke::new(w, color));
+            poly(p, vec![m(11.7, 12.0), m(20.2, 12.0)], w, color, false);
+            poly(p, vec![m(16.2, 12.0), m(16.2, 15.4)], w, color, false);
+            poly(p, vec![m(19.8, 12.0), m(19.8, 14.8)], w, color, false);
         }
         Icon::Settings => {
             let c = m(12.0, 12.0);

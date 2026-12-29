@@ -1,5 +1,5 @@
 //! User settings stored at `%APPDATA%\Yoink\settings.json`.
-//! Holds the capture hotkey choice and the appearance preference.
+//! Holds the capture hotkey choice, appearance and the UX toggles.
 
 use std::path::PathBuf;
 
@@ -11,6 +11,12 @@ pub struct Settings {
     pub hotkey: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Pixel magnifier lens while selecting / resizing. Off by default.
+    #[serde(default = "default_magnifier")]
+    pub magnifier: bool,
+    /// Show a native Windows notification once the upload link is on the clipboard.
+    #[serde(default = "default_notify_on_upload")]
+    pub notify_on_upload: bool,
 }
 
 fn default_hotkey() -> String {
@@ -21,9 +27,22 @@ fn default_theme() -> String {
     "system".to_owned()
 }
 
+fn default_magnifier() -> bool {
+    false
+}
+
+fn default_notify_on_upload() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { hotkey: default_hotkey(), theme: default_theme() }
+        Self {
+            hotkey: default_hotkey(),
+            theme: default_theme(),
+            magnifier: default_magnifier(),
+            notify_on_upload: default_notify_on_upload(),
+        }
     }
 }
 
@@ -103,5 +122,46 @@ pub fn resolve_theme(setting: &str) -> &'static str {
                 "dark"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_ux_decisions() {
+        let s = Settings::default();
+        assert_eq!(s.hotkey, "prtsc");
+        assert_eq!(s.theme, "system");
+        assert!(!s.magnifier, "pixel magnifier is off by default");
+        assert!(s.notify_on_upload, "upload notification is on by default");
+    }
+
+    #[test]
+    fn older_settings_files_get_new_defaults() {
+        let legacy = r#"{"hotkey":"f9","theme":"light"}"#;
+        let s: Settings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(s.hotkey, "f9");
+        assert_eq!(s.theme, "light");
+        assert!(!s.magnifier);
+        assert!(s.notify_on_upload);
+    }
+
+    #[test]
+    fn toggles_roundtrip_through_json() {
+        let s = Settings { magnifier: true, notify_on_upload: false, ..Settings::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, back);
+        assert!(back.magnifier);
+        assert!(!back.notify_on_upload);
+    }
+
+    #[test]
+    fn theme_setting_resolves_explicit_values() {
+        assert_eq!(resolve_theme("light"), "light");
+        assert_eq!(resolve_theme("dark"), "dark");
+        assert!(matches!(resolve_theme("system"), "light" | "dark"));
     }
 }

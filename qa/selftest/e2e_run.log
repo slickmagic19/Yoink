@@ -1,0 +1,3 @@
+YOINK_QA_NOTIFY shown title="Link copied to clipboard" body=https://i.ibb.co/mock123/yoink-e2e.png
+YOINK_QA_UPLOAD ok url=https://i.ibb.co/mock123/yoink-e2e.png bytes=28323 copied=true overlay_closed=true notify=shown
+YOINK_QA_RENDER qa/renders\e2e.png
