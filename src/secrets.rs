@@ -243,6 +243,42 @@ fn dpapi_load_from(path: &std::path::Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Writes, reads back and removes throwaway credentials in both backends (`--selftest`).
+#[cfg(windows)]
+pub fn selfcheck() -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let target = format!("Yoink/selftest-{}", std::process::id());
+    cred_write(&target, "selftest-key-123")?;
+    let back = cred_read(&target)?;
+    cred_delete(&target)?;
+    if back.as_deref() != Some("selftest-key-123") {
+        return Err("Credential Manager roundtrip mismatch".to_owned());
+    }
+    notes.push("Windows Credential Manager roundtrip ok".to_owned());
+
+    let dir = std::env::temp_dir().join(format!("yoink-selftest-{}", std::process::id()));
+    let file = dir.join("credentials.bin");
+    let _ = std::fs::remove_dir_all(&dir);
+    dpapi_save_to(&file, "selftest-key-123")?;
+    let raw = std::fs::read(&file).map_err(|e| e.to_string())?;
+    let plain_leak = raw.windows(17).any(|w| w == b"selftest-key-123");
+    let back2 = dpapi_load_from(&file)?;
+    let _ = std::fs::remove_dir_all(&dir);
+    if plain_leak {
+        return Err("DPAPI file contained plaintext".to_owned());
+    }
+    if back2.as_deref() != Some("selftest-key-123") {
+        return Err("DPAPI roundtrip mismatch".to_owned());
+    }
+    notes.push("DPAPI file roundtrip ok (no plaintext at rest)".to_owned());
+    Ok(notes)
+}
+
+#[cfg(not(windows))]
+pub fn selfcheck() -> Result<Vec<String>, String> {
+    Ok(vec!["skipped: credential storage is Windows-only".to_owned()])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

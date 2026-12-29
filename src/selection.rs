@@ -13,6 +13,7 @@ pub struct SelRect {
     pub y1: f32,
 }
 
+#[allow(dead_code)]
 impl SelRect {
     pub fn from_points(a: Pos2, b: Pos2) -> Self {
         Self { x0: a.x.min(b.x), y0: a.y.min(b.y), x1: a.x.max(b.x), y1: a.y.max(b.y) }
@@ -40,7 +41,7 @@ impl SelRect {
     pub fn size(&self) -> Vec2 {
         Vec2::new(self.width(), self.height())
     }
-    pub fn to_rect(&self) -> Rect {
+    pub fn rect(self) -> Rect {
         Rect::from_min_max(Pos2::new(self.x0, self.y0), Pos2::new(self.x1, self.y1))
     }
     pub fn from_rect(r: Rect) -> Self {

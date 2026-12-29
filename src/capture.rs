@@ -2,6 +2,7 @@
 
 use image::RgbaImage;
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
     pub x: i32,

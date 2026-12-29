@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Astryx design tokens translated to egui.
 //!
 //! Source of truth: meta/astryx `packages/core/src/theme/tokens.stylex.ts`.

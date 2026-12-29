@@ -1,0 +1,338 @@
+//! Non-interactive end-to-end pipeline check: `yoink --selftest`.
+//!
+//! capture → programmatic selection → annotations → export PNG → compression
+//! ladder (incl. a synthetic oversized image) → upload to a local mock imgbb →
+//! credential storage roundtrip. Artifacts go to `qa/selftest/`.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use eframe::egui::Pos2;
+use image::RgbaImage;
+
+use crate::annotate::{self, Annotation};
+use crate::capture;
+use crate::imgbb::{self, UploadEvent, UploadJob};
+use crate::selection::SelRect;
+use crate::{qa, secrets, settings};
+
+const MOCK_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+/// Minimal one-shot imgbb mock: accepts one POST and answers with a canned payload.
+fn spawn_mock() -> Result<(String, std::thread::JoinHandle<(String, usize)>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = match listener.accept() {
+            Ok(s) => s,
+            Err(_) => return (String::new(), 0),
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while buf.len() < pos + 4 + len {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                let payload = r#"{"data":{"id":"selftest","url":"https://i.ibb.co/selftest/yoink-selftest.png","display_url":"https://i.ibb.co/selftest/yoink-selftest.png","url_viewer":"https://ibb.co/selftest","delete_url":"https://ibb.co/delete/selftest"},"success":true,"status":200}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                return (body, buf.len());
+            }
+        }
+        (String::new(), buf.len())
+    });
+    Ok((format!("http://{addr}/1/upload"), handle))
+}
+
+fn noise(w: u32, h: u32, seed: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(w, h);
+    let mut state = seed.wrapping_mul(2654435761).max(1);
+    for p in img.pixels_mut() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        p.0 = [(state & 0xFF) as u8, ((state >> 8) & 0xFF) as u8, ((state >> 16) & 0xFF) as u8, 255];
+    }
+    img
+}
+
+pub fn run(out_dir: &Path) -> i32 {
+    let mut lines: Vec<String> = Vec::new();
+    let started = Instant::now();
+    let mut ok = true;
+    let step = |lines: &mut Vec<String>, pass: bool, msg: String| {
+        println!("[{}] {msg}", if pass { "PASS" } else { "FAIL" });
+        lines.push(format!("[{}] {msg}", if pass { "PASS" } else { "FAIL" }));
+        pass
+    };
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        println!("[FAIL] cannot create {}: {e}", out_dir.display());
+        return 1;
+    }
+
+    // 1. Live capture.
+    let cap = match capture::capture_virtual_screen() {
+        Ok(c) => {
+            ok &= step(
+                &mut lines,
+                true,
+                format!("capture: live {}x{} px, scale {:.2}, {} monitor(s)", cap_w(&c), cap_h(&c), c.scale, c.monitors.len()),
+            );
+            c
+        }
+        Err(e) => {
+            println!("[FAIL] capture: {e}");
+            return 1;
+        }
+    };
+
+    // 2. Programmatic selection + annotations.
+    let (w, h) = (cap.width() as f32, cap.height() as f32);
+    let sel = SelRect::from_xywh((w * 0.27).round(), (h * 0.29).round(), 612.0_f32.min(w * 0.58), 271.0_f32.min(h * 0.44));
+    let s = cap.scale;
+    let annotations = vec![
+        Annotation::Rect {
+            rect: SelRect::from_xywh(sel.x0 + 60.0 * s, sel.y0 + 50.0 * s, 180.0 * s, 90.0 * s),
+            color: [0x00, 0x64, 0xE0, 255],
+            width: 3.0 * s,
+        },
+        Annotation::Arrow {
+            a: Pos2::new(sel.x0 + 300.0 * s, sel.y1 - 60.0 * s),
+            b: Pos2::new(sel.x0 + 420.0 * s, sel.y0 + 70.0 * s),
+            color: [0xE3, 0x19, 0x3B, 255],
+            width: 3.5 * s,
+        },
+        Annotation::Text {
+            pos: Pos2::new(sel.x0 + 70.0 * s, sel.y0 + 30.0 * s),
+            text: "Yoink selftest".to_owned(),
+            size: 26.0 * s,
+            color: [0x0D, 0x86, 0x26, 255],
+        },
+    ];
+    let (rx, ry, rw, rh) = sel.pixel_bounds((cap.width(), cap.height()));
+    let export = annotate::render_region(&cap.image, (rx, ry, rw, rh), &annotations);
+    let export_path = out_dir.join("export.png");
+    let saved = export.save(&export_path).is_ok();
+    ok &= step(
+        &mut lines,
+        saved && export.dimensions() == (rw, rh),
+        format!("export: rendered selection {}x{} → {} ({})", rw, rh, export_path.display(), if saved { "saved" } else { "write failed" }),
+    );
+
+    // 3. Compression ladder.
+    let prepared = imgbb::prepare_image(&export, imgbb::SAFE_LIMIT_BYTES);
+    ok &= step(
+        &mut lines,
+        prepared.as_ref().map(|p| p.bytes.len() <= imgbb::SAFE_LIMIT_BYTES).unwrap_or(false),
+        match &prepared {
+            Ok(p) => format!(
+                "compress(export): {} → {} ({}), {}×{}",
+                imgbb::format_bytes(p.original_bytes),
+                imgbb::format_bytes(p.bytes.len()),
+                p.mime,
+                p.width,
+                p.height
+            ),
+            Err(e) => format!("compress(export) failed: {e}"),
+        },
+    );
+    let big = noise(1400, 900, 42);
+    let big_started = Instant::now();
+    let big_prepared = imgbb::prepare_image(&big, 1_500_000);
+    let mut big_ok = false;
+    let big_msg = match &big_prepared {
+        Ok(p) => {
+            big_ok = p.bytes.len() <= 1_500_000;
+            format!(
+                "compress(noisy 1400×900, limit 1.5 MB): {} → {} ({} q{:?}) at {}×{} in {} ms; ladder: {}",
+                imgbb::format_bytes(p.original_bytes),
+                imgbb::format_bytes(p.bytes.len()),
+                p.mime,
+                p.quality,
+                p.width,
+                p.height,
+                big_started.elapsed().as_millis(),
+                p.notes.join(" | ")
+            )
+        }
+        Err(e) => format!("compress(noisy) failed: {e}"),
+    };
+    ok &= step(&mut lines, big_ok, big_msg);
+    let under_32 = prepared.as_ref().map(|p| p.bytes.len() < imgbb::IMGBB_LIMIT_BYTES).unwrap_or(false)
+        && big_prepared.as_ref().map(|p| p.bytes.len() < imgbb::IMGBB_LIMIT_BYTES).unwrap_or(false);
+    ok &= step(&mut lines, under_32, format!("all payloads are under imgbb's 32 MB limit ({})", imgbb::format_bytes(imgbb::IMGBB_LIMIT_BYTES)));
+
+    // 4. Upload to the local mock through the real worker thread.
+    match spawn_mock() {
+        Ok((endpoint, server)) => match prepared {
+            Ok(_) => {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let rx = imgbb::spawn_upload(UploadJob {
+                    image: export.clone(),
+                    api_key: MOCK_KEY.to_owned(),
+                    endpoint: endpoint.clone(),
+                    base_name: "yoink-selftest".to_owned(),
+                    cancel,
+                });
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut progress_events = 0usize;
+                let mut outcome: Option<Result<imgbb::UploadSuccess, imgbb::UploadFailure>> = None;
+                while Instant::now() < deadline && outcome.is_none() {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(UploadEvent::Progress { .. }) => progress_events += 1,
+                        Ok(UploadEvent::Done(s)) => outcome = Some(Ok(s)),
+                        Ok(UploadEvent::Failed(f)) => outcome = Some(Err(f)),
+                        Ok(UploadEvent::Stage(_)) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => break,
+                    }
+                }
+                let request = server.join().unwrap_or_default();
+                match outcome {
+                    Some(Ok(s)) => {
+                        let body_ok = request.0.starts_with(&format!("key={MOCK_KEY}&image="));
+                        let name_ok = request.0.contains("&name=yoink-selftest");
+                        let json = serde_json::json!({
+                            "url": s.url,
+                            "viewer_url": s.viewer_url,
+                            "delete_url": s.delete_url,
+                            "prepared": {
+                                "bytes": s.prepared.bytes,
+                                "original_bytes": s.prepared.original_bytes,
+                                "width": s.prepared.width,
+                                "height": s.prepared.height,
+                                "mime": s.prepared.mime,
+                            },
+                            "elapsed_ms": s.elapsed_ms,
+                            "mock_endpoint": endpoint,
+                            "request_body_bytes": request.0.len(),
+                            "progress_events": progress_events,
+                        });
+                        let _ = std::fs::write(
+                            out_dir.join("upload-result.json"),
+                            serde_json::to_string_pretty(&json).unwrap_or_default(),
+                        );
+                        ok &= step(
+                            &mut lines,
+                            body_ok && name_ok && s.url == "https://i.ibb.co/selftest/yoink-selftest.png" && progress_events > 0,
+                            format!(
+                                "upload(mock): {} → {} · {} progress events · request body {} · elapsed {} ms",
+                                endpoint,
+                                s.url,
+                                progress_events,
+                                imgbb::format_bytes(request.0.len()),
+                                s.elapsed_ms
+                            ),
+                        );
+                    }
+                    Some(Err(f)) => {
+                        ok &= step(
+                            &mut lines,
+                            false,
+                            format!("upload(mock) failed: {}{}", f.message, if f.cancelled { " (cancelled)" } else { "" }),
+                        );
+                    }
+                    None => {
+                        ok &= step(&mut lines, false, "upload(mock): timed out after 30s".to_owned());
+                    }
+                }
+                // 5. Cancellation path: a pre-cancelled job must fail fast without hitting the network.
+                let cancel2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let rx2 = imgbb::spawn_upload(UploadJob {
+                    image: export,
+                    api_key: MOCK_KEY.to_owned(),
+                    endpoint: "http://127.0.0.1:9/1/upload".to_owned(),
+                    base_name: "yoink-selftest".to_owned(),
+                    cancel: cancel2,
+                });
+                let mut cancelled_ok = false;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    match rx2.recv_timeout(Duration::from_millis(300)) {
+                        Ok(UploadEvent::Failed(f)) if f.cancelled => {
+                            cancelled_ok = true;
+                            break;
+                        }
+                        Ok(UploadEvent::Done(_)) => break,
+                        Ok(_) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => break,
+                    }
+                }
+                ok &= step(&mut lines, cancelled_ok, "cancel: a pre-cancelled upload stops without sending".to_owned());
+            }
+            Err(e) => {
+                ok &= step(&mut lines, false, format!("upload(mock): preparation failed: {e}"));
+            }
+        },
+        Err(e) => {
+            ok &= step(&mut lines, false, format!("mock server failed: {e}"));
+        }
+    }
+
+    // 6. Credential storage roundtrip (Credential Manager + DPAPI file).
+    match secrets::selfcheck() {
+        Ok(notes) => ok &= step(&mut lines, true, format!("secrets: {}", notes.join("; "))),
+        Err(e) => ok &= step(&mut lines, false, format!("secrets: {e}")),
+    }
+
+    // 7. Settings serialization roundtrip.
+    let s0 = settings::Settings::default();
+    let s1: Result<settings::Settings, _> = serde_json::from_str(&serde_json::to_string(&s0).unwrap_or_default());
+    ok &= step(
+        &mut lines,
+        s1.as_ref().map(|v| v == &s0).unwrap_or(false),
+        format!("settings: default roundtrip (hotkey={}, theme={})", s0.hotkey, s0.theme),
+    );
+
+    // 8. Fixture sanity for QA scenes.
+    let fixture = qa::fixture_desktop(640, 400);
+    ok &= step(&mut lines, fixture.dimensions() == (640, 400), "fixture: 640×400 desktop generated".to_owned());
+
+    let summary = format!(
+        "Yoink selftest {}\nresult: {}\nelapsed: {} ms\n\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        if ok { "PASS" } else { "FAIL" },
+        started.elapsed().as_millis(),
+        lines.join("\n")
+    );
+    let _ = std::fs::write(out_dir.join("summary.txt"), &summary);
+    println!("\n--- summary (saved to {}) ---\n{summary}", out_dir.join("summary.txt").display());
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cap_w(c: &capture::Capture) -> u32 {
+    c.width()
+}
+
+fn cap_h(c: &capture::Capture) -> u32 {
+    c.height()
+}

@@ -30,6 +30,7 @@ pub fn endpoint() -> String {
         .unwrap_or_else(|| IMGBB_ENDPOINT.to_owned())
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PreparedImage {
     pub bytes: Vec<u8>,
@@ -40,13 +41,6 @@ pub struct PreparedImage {
     pub original_bytes: usize,
     pub notes: Vec<String>,
     pub quality: Option<u8>,
-}
-
-impl PreparedImage {
-    /// Fraction smaller than the original PNG (0.0 .. 1.0). Negative means larger.
-    pub fn savings_ratio(&self) -> f32 {
-        1.0 - self.bytes.len() as f32 / self.original_bytes.max(1) as f32
-    }
 }
 
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
@@ -193,6 +187,7 @@ pub struct UploadSuccess {
     pub elapsed_ms: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct UploadFailure {
     pub message: String,
@@ -291,6 +286,7 @@ pub fn build_form_body(api_key: &str, base64_image: &str, name: &str) -> String 
 }
 
 /// Upload an already-prepared image. `on_progress` receives 0.0..=1.0 as request bytes leave.
+#[allow(dead_code)]
 pub fn upload_prepared(
     endpoint: &str,
     api_key: &str,

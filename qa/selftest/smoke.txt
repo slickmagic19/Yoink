@@ -1,0 +1,14 @@
+== A. launch to tray ==
+tray: pid=20092 exited=False hwnd=591696 visible=True rect=0,0 6x6 overlay=False
+== B. second instance is refused ==
+second instance exit code: 0
+yoink processes after second launch: 1
+== C. --capture opens the overlay; Esc dismisses it ==
+overlay: pid=13688 exited=False hwnd=13304940 visible=True rect=0,0 1280x800 overlay=True
+after Esc: pid=13688 exited=False hwnd=1180050 visible=True rect=0,0 6x6 overlay=False
+== D. global hotkey (WM_HOTKEY) opens the overlay; Esc returns to tray ==
+tray: pid=5848 exited=False hwnd=1245586 visible=True rect=0,0 6x6 overlay=False
+hotkey message window: 1902240
+after WM_HOTKEY: pid=5848 exited=False hwnd=5243724 visible=True rect=0,0 1280x800 overlay=True
+after Esc: pid=5848 exited=False hwnd=1245586 visible=True rect=0,0 6x6 overlay=False
+remaining yoink processes: 0

@@ -1,0 +1,16 @@
+{
+  "delete_url": "https://ibb.co/delete/selftest",
+  "elapsed_ms": 12,
+  "mock_endpoint": "http://127.0.0.1:58891/1/upload",
+  "prepared": {
+    "bytes": 62103,
+    "height": 271,
+    "mime": "image/png",
+    "original_bytes": 62103,
+    "width": 612
+  },
+  "progress_events": 6,
+  "request_body_bytes": 88345,
+  "url": "https://i.ibb.co/selftest/yoink-selftest.png",
+  "viewer_url": "https://ibb.co/selftest"
+}

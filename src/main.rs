@@ -9,6 +9,7 @@ mod imgbb;
 mod qa;
 mod secrets;
 mod selection;
+mod selftest;
 mod settings;
 mod theme;
 
@@ -22,6 +23,7 @@ Yoink — Lightshot-style screenshot tool for Windows
 USAGE:
     yoink                 Run in the system tray (PrtSc or Ctrl+Shift+Y to capture)
     yoink --capture       Start a capture immediately
+    yoink --selftest      Run the non-interactive end-to-end pipeline check (writes qa/selftest/)
     yoink --help          Show this help
     yoink --version       Show the version
 
@@ -61,6 +63,17 @@ fn main() -> eframe::Result<()> {
         println!("Yoink {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if args.iter().any(|a| a == "--selftest") {
+        let out = args
+            .iter()
+            .position(|a| a == "--out")
+            .and_then(|i| args.get(i + 1))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("qa/selftest"));
+        let code = selftest::run(&out);
+        std::process::exit(code);
+    }
+
     let auto_capture = args.iter().any(|a| a == "--capture" || a == "-c");
     let qa = qa::QaRuntime::from_env();
 

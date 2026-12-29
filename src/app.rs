@@ -17,7 +17,7 @@ use image::RgbaImage;
 
 use crate::annotate::{self, Annotation};
 use crate::capture::{self, Capture};
-use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT};
+use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT, MENU_SETTINGS};
 use crate::icons::{self, Icon};
 use crate::imgbb::{self, PreparedSummary, Stage, UploadEvent, UploadFailure, UploadJob, UploadSuccess};
 use crate::qa::QaRuntime;
@@ -115,7 +115,6 @@ struct Toast {
 
 #[derive(Clone, Copy)]
 struct Geo {
-    canvas: Rect,
     toolbar: Option<Rect>,
     actionbar: Option<Rect>,
     card: Option<Rect>,
@@ -189,6 +188,7 @@ pub struct YoinkApp {
     notice: Option<String>,
     qa: Option<QaRuntime>,
     qa_cursor: Option<Pos2>,
+    idle_hidden: bool,
 }
 
 impl YoinkApp {
@@ -237,6 +237,7 @@ impl YoinkApp {
             notice: None,
             qa: None,
             qa_cursor: None,
+            idle_hidden: false,
         };
 
         if let Some(qa) = qa {
@@ -289,6 +290,7 @@ impl YoinkApp {
 
         self.capture = Some(cap);
         self.capture_tex = Some(tex);
+        self.idle_hidden = false;
         self.reset_selection();
         self.notice = None;
         self.tool = None;
@@ -325,9 +327,11 @@ impl YoinkApp {
         self.capture_tex = None;
         self.toast = None;
         self.cursor = CursorIcon::Default;
+        self.idle_hidden = true;
     }
 
     fn set_notice(&mut self, ctx: &Context, msg: String) {
+        self.idle_hidden = false;
         self.notice = Some(msg);
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
@@ -347,12 +351,8 @@ impl YoinkApp {
         }
     }
 
-    fn to_logical(&self, p: Pos2, scale: f32) -> Pos2 {
-        Pos2::new(p.x / scale, p.y / scale)
-    }
-
     fn to_logical_rect(&self, r: Rect, scale: f32) -> Rect {
-        Rect::from_min_max(self.to_logical(r.min, scale), self.to_logical(r.max, scale))
+        Rect::from_min_max(to_logical(r.min, scale), to_logical(r.max, scale))
     }
 
     fn ink_rgba(&self) -> [u8; 4] {
@@ -387,16 +387,16 @@ impl YoinkApp {
             UploadUi::Idle => 0.0,
             UploadUi::Optimizing => 76.0,
             UploadUi::Uploading { .. } => 96.0,
-            UploadUi::Done(_) => 100.0,
+            UploadUi::Done(_) => 126.0,
             UploadUi::Failed(_) => 116.0,
         }
     }
 
     fn compute_geo(&self, screen: Rect) -> Geo {
-        let mut geo = Geo { canvas: screen, toolbar: None, actionbar: None, card: None, palette: None };
+        let mut geo = Geo { toolbar: None, actionbar: None, card: None, palette: None };
         let Some(sel) = self.selection else { return geo };
         let scale = self.capture.as_ref().map(|c| c.scale).unwrap_or(1.0);
-        let sel_l = self.to_logical_rect(sel.to_rect(), scale);
+        let sel_l = self.to_logical_rect(sel.rect(), scale);
 
         // Right-side annotation toolbar.
         let tx = if sel_l.right() + BAR_GAP + TOOLBAR_W <= screen.right() - EDGE {
@@ -994,13 +994,13 @@ impl YoinkApp {
     fn paint_canvas(&mut self, ctx: &Context, screen: Rect, geo: &Geo) {
         let (Some(cap), Some(tex)) = (&self.capture, &self.capture_tex) else { return };
         let scale = cap.scale;
-        let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::new("yoink-canvas")));
+        let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("yoink-canvas")));
         painter.rect_filled(screen, CornerRadius::ZERO, DARK.body);
         painter.image(tex.id(), screen, UV_FULL, Color32::WHITE);
 
         let dim = Color32::from_rgba_premultiplied(0, 0, 0, 100);
         if let Some(sel) = self.selection {
-            let sel_l = self.to_logical_rect(sel.to_rect(), scale);
+            let sel_l = self.to_logical_rect(sel.rect(), scale);
             // Dim everything outside the selection.
             painter.rect_filled(Rect::from_min_max(screen.min, Pos2::new(screen.max.x, sel_l.min.y)), CornerRadius::ZERO, dim);
             painter.rect_filled(Rect::from_min_max(Pos2::new(screen.min.x, sel_l.max.y), screen.max), CornerRadius::ZERO, dim);
@@ -1037,7 +1037,7 @@ impl YoinkApp {
             painter.rect_stroke(sel_l, CornerRadius::ZERO, Stroke::new(2.0, ACCENT_BORDER), StrokeKind::Middle);
             if self.handles_visible() {
                 for h in Handle::ALL {
-                    let c = self.to_logical(h.position(sel), scale);
+                    let c = to_logical(h.position(sel), scale);
                     let hot = self.hot_handle == Some(h);
                     let r = Rect::from_center_size(c, Vec2::splat(if hot { HANDLE_SIZE + 2.0 } else { HANDLE_SIZE }));
                     painter.rect_filled(r, CornerRadius::same(2), Color32::WHITE);
@@ -1093,7 +1093,7 @@ impl YoinkApp {
         let elapsed = ctx.input(|i| i.time) as f32;
 
         if let Some(toolbar) = geo.toolbar {
-            Area::new(Id::new("yoink-toolbar"))
+            Area::new(Id::unique("yoink-toolbar"))
                 .order(Order::Foreground)
                 .fixed_pos(toolbar.min)
                 .show(ctx, |ui| {
@@ -1138,7 +1138,7 @@ impl YoinkApp {
         if let Some(actionbar) = geo.actionbar {
             let link_enabled = matches!(self.upload, UploadUi::Done(_));
             let busy = self.upload_busy();
-            Area::new(Id::new("yoink-actionbar"))
+            Area::new(Id::unique("yoink-actionbar"))
                 .order(Order::Foreground)
                 .fixed_pos(actionbar.min)
                 .show(ctx, |ui| {
@@ -1171,7 +1171,7 @@ impl YoinkApp {
         }
 
         if let Some(palette) = geo.palette {
-            Area::new(Id::new("yoink-palette"))
+            Area::new(Id::unique("yoink-palette"))
                 .order(Order::Foreground)
                 .fixed_pos(palette.min)
                 .show(ctx, |ui| {
@@ -1201,6 +1201,45 @@ impl YoinkApp {
                 });
         }
 
+        if self.text.is_some() {
+            let scale = self.capture.as_ref().map(|c| c.scale).unwrap_or(1.0);
+            let ink = self.ink;
+            if let Some(text) = &mut self.text {
+                let pos = Pos2::new(text.pos.x / scale, text.pos.y / scale);
+                let font = FontId::new((text.size / scale).max(8.0), theme::semibold());
+                let field_w = (annotate::measure_text(&text.buffer, text.size).0 / scale).max(48.0) + 30.0;
+                let mut edit_resp = None;
+                Area::new(Id::unique("yoink-text-edit"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos)
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .fill(Color32::from_black_alpha(84))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                let edit = TextEdit::singleline(&mut text.buffer)
+                                    .font(font)
+                                    .text_color(ink)
+                                    .frame(Frame::NONE)
+                                    .desired_width(field_w)
+                                    .hint_text(RichText::new("Type…").color(Color32::from_white_alpha(150)));
+                                edit_resp = Some(ui.add(edit));
+                            });
+                    });
+                if let Some(resp) = edit_resp {
+                    if text.focus {
+                        resp.request_focus();
+                        text.focus = false;
+                    }
+                    self.text_rect = Some(resp.rect);
+                    if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                        self.commit_text();
+                    }
+                }
+            }
+        }
+
         if let Some(card) = geo.card {
             self.paint_card(ctx, card, elapsed, &mut actions);
         }
@@ -1222,7 +1261,7 @@ impl YoinkApp {
                     ToastKind::Success => (DARK.success_text, Icon::Check),
                     ToastKind::Error => (DARK.error_text, Icon::Warn),
                 };
-                Area::new(Id::new("yoink-toast"))
+                Area::new(Id::unique("yoink-toast"))
                     .order(Order::Foreground)
                     .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
                     .show(ctx, |ui| {
@@ -1241,7 +1280,7 @@ impl YoinkApp {
         if let Some(toast) = &self.toast {
             if self.pending_close.is_some() && Instant::now() < toast.until {
                 let text = toast.text.clone();
-                Area::new(Id::new("yoink-toast-close"))
+                Area::new(Id::unique("yoink-toast-close"))
                     .order(Order::Foreground)
                     .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
@@ -1262,7 +1301,7 @@ impl YoinkApp {
     fn paint_card(&mut self, ctx: &Context, rect: Rect, elapsed: f32, actions: &mut Vec<Action>) {
         let state = self.upload.clone();
         let thumb = self.thumb_tex.clone();
-        Area::new(Id::new("yoink-card"))
+        Area::new(Id::unique("yoink-card"))
             .order(Order::Foreground)
             .fixed_pos(rect.min)
             .show(ctx, |ui| {
@@ -1334,7 +1373,7 @@ impl YoinkApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                                 if let Some(tex) = &thumb {
-                                    let ts = tex.size_vec2();
+                                    let ts = tex.resolution_vec2();
                                     let target_h = 58.0;
                                     let w = (ts.x * target_h / ts.y.max(1.0)).clamp(40.0, 110.0);
                                     let (r, _) = ui.allocate_exact_size(Vec2::new(w, target_h), Sense::hover());
@@ -1348,7 +1387,8 @@ impl YoinkApp {
                                     );
                                 }
                                 ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                                         ui.painter().circle_filled(r.center(), 10.0, Color32::from_rgb(0x0B, 0x99, 0x1F));
@@ -1360,10 +1400,11 @@ impl YoinkApp {
                                         );
                                     });
                                     let mut meta = format!(
-                                        "{} · {}×{}",
+                                        "{} · {}×{} · {:.1}s",
                                         imgbb::format_bytes(success.prepared.bytes),
                                         success.prepared.width,
-                                        success.prepared.height
+                                        success.prepared.height,
+                                        success.elapsed_ms as f32 / 1000.0
                                     );
                                     if success.prepared.original_bytes > success.prepared.bytes * 12 / 10 {
                                         let saved = (1.0
@@ -1376,37 +1417,38 @@ impl YoinkApp {
                                         ));
                                     }
                                     ui.label(RichText::new(meta).size(12.0).color(DARK.text_secondary));
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                        let link = ui.add(
-                                            Label::new(RichText::new(&success.url).size(12.5).color(DARK.text_accent))
-                                                .sense(Sense::click())
-                                                .truncate(),
-                                        );
-                                        if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                            actions.push(Action::OpenUrl(success.viewer_url.clone()));
-                                        }
-                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                        if resp.hovered() {
-                                            ui.painter().rect_filled(r, CornerRadius::same(4), Color32::from_white_alpha(18));
-                                        }
-                                        icons::paint(
-                                            ui.painter(),
-                                            Icon::External,
-                                            r.shrink(2.0),
-                                            if resp.hovered() { DARK.text_accent } else { DARK.text_secondary },
-                                        );
-                                        if resp.on_hover_text("Open in browser").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                            actions.push(Action::OpenUrl(success.viewer_url.clone()));
-                                        }
-                                    });
-                                    ui.label(
-                                        RichText::new("Link copied to clipboard")
-                                            .size(12.0)
-                                            .color(DARK.success_text),
-                                    );
                                 });
                             });
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                let link = ui.add(
+                                    Label::new(RichText::new(&success.url).size(12.5).color(DARK.text_accent))
+                                        .sense(Sense::click()),
+                                );
+                                if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    actions.push(Action::OpenUrl(success.viewer_url.clone()));
+                                }
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(r, CornerRadius::same(4), Color32::from_white_alpha(18));
+                                }
+                                icons::paint(
+                                    ui.painter(),
+                                    Icon::External,
+                                    r.shrink(2.0),
+                                    if resp.hovered() { DARK.text_accent } else { DARK.text_secondary },
+                                );
+                                if resp.on_hover_text("Open in browser").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    actions.push(Action::OpenUrl(success.viewer_url.clone()));
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("Link copied to clipboard")
+                                    .size(12.0)
+                                    .color(DARK.success_text),
+                            );
                         }
                         UploadUi::Failed(failure) => {
                             ui.horizontal(|ui| {
@@ -1458,7 +1500,7 @@ impl YoinkApp {
         let hooks_err = self.hooks.as_ref().and_then(|h| h.last_error.clone());
         let registered = self.hooks.as_ref().map(|h| h.hotkeys.join(" + ")).unwrap_or_default();
         let has_key = self.api_key.is_some();
-        Area::new(Id::new("yoink-settings-dialog"))
+        Area::new(Id::unique("yoink-settings-dialog"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1549,7 +1591,7 @@ impl YoinkApp {
 
     fn paint_key_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let mut submit = false;
-        Area::new(Id::new("yoink-key-dialog"))
+        Area::new(Id::unique("yoink-key-dialog"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1887,8 +1929,15 @@ impl YoinkApp {
                 self.settings.theme = "light".to_owned();
                 self.settings_open = true;
             }
-            "uploading-live" => {
+            "textedit" => {
                 paint_scene(self);
+                let scale = self.capture.as_ref().map(|c| c.scale).unwrap_or(1.0);
+                self.text = Some(TextSession {
+                    pos: Pos2::new(sel.x0 + 84.0 * scale, sel.y0 + 152.0 * scale),
+                    buffer: "Typing a note…".to_owned(),
+                    size: 22.0 * scale,
+                    focus: false,
+                });
             }
             _ => paint_scene(self),
         }
@@ -1902,8 +1951,8 @@ impl YoinkApp {
 fn qa_annotations(sel: SelRect, scale: f32) -> Vec<Annotation> {
     let red = rgba(theme::INKS[0].1);
     let amber = rgba(theme::INKS[1].1);
-    let green = rgba(theme::INKS[2].1);
-    let blue = rgba(theme::INKS[3].1);
+    let green = rgba(theme::INKS[3].1);
+    let blue = rgba(theme::INKS[4].1);
     let a = Pos2::new(sel.x0 + 64.0 * scale, sel.y1 - 56.0 * scale);
     let b = Pos2::new(sel.x0 + 232.0 * scale, sel.y0 + 76.0 * scale);
     let mut pen = Vec::new();
@@ -1929,6 +1978,10 @@ fn qa_annotations(sel: SelRect, scale: f32) -> Vec<Annotation> {
             color: green,
         },
     ]
+}
+
+fn to_logical(p: Pos2, scale: f32) -> Pos2 {
+    Pos2::new(p.x / scale, p.y / scale)
 }
 
 fn rgba(c: Color32) -> [u8; 4] {
@@ -2276,6 +2329,12 @@ impl eframe::App for YoinkApp {
             }
         }
         if self.capture.is_none() {
+            if self.notice.is_none() && !self.idle_hidden {
+                // eframe shows the window while creating the viewport; hide it again
+                // so a tray launch leaves nothing on screen.
+                self.idle_hidden = true;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
