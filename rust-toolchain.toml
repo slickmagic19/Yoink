@@ -1,0 +1,5 @@
+[toolchain]
+# This machine has the MinGW-w64 (GNU) toolchain and no Visual Studio build tools,
+# so the project pins the GNU host. Switch to `stable-x86_64-pc-windows-msvc` if
+# you build on a machine with the MSVC C++ workload installed.
+channel = "stable-x86_64-pc-windows-gnu"

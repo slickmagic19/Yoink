@@ -1,0 +1,93 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod annotate;
+mod app;
+mod capture;
+mod hotkey;
+mod icons;
+mod imgbb;
+mod qa;
+mod secrets;
+mod selection;
+mod settings;
+mod theme;
+
+use std::sync::Arc;
+
+use eframe::egui;
+
+const HELP: &str = "\
+Yoink — Lightshot-style screenshot tool for Windows
+
+USAGE:
+    yoink                 Run in the system tray (PrtSc or Ctrl+Shift+Y to capture)
+    yoink --capture       Start a capture immediately
+    yoink --help          Show this help
+    yoink --version       Show the version
+
+ENVIRONMENT (QA / testing):
+    YOINK_IMGBB_ENDPOINT  Override the imgbb upload endpoint (default https://api.imgbb.com/1/upload)
+    YOINK_QA_SCENE        Render a scripted scene and save a screenshot (see qa/README.md)
+    YOINK_QA_OUT          Output folder for QA screenshots
+    YOINK_QA_SOURCE       fixture | live
+";
+
+/// Keeps a second launch from stacking a second tray icon (named kernel mutex).
+#[cfg(windows)]
+fn acquire_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = r"Local\Yoink.SingleInstance".encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    let err = unsafe { GetLastError() };
+    err != ERROR_ALREADY_EXISTS
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance() -> bool {
+    true
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("Yoink {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let auto_capture = args.iter().any(|a| a == "--capture" || a == "-c");
+    let qa = qa::QaRuntime::from_env();
+
+    if qa.is_none() && !acquire_single_instance() {
+        eprintln!("Yoink is already running in the system tray.");
+        return Ok(());
+    }
+
+    let icon = Arc::new(egui::IconData { rgba: icons::tray_icon(64), width: 64, height: 64 });
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Yoink")
+            .with_app_id("yoink")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_visible(false)
+            .with_taskbar(false)
+            .with_inner_size([640.0, 400.0])
+            .with_min_inner_size([320.0, 200.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Yoink",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(app::YoinkApp::new(cc, auto_capture, qa)))),
+    )
+}

@@ -1,0 +1,2379 @@
+//! Yoink's overlay: frozen screenshot, dimmed region, selection with 8 handles,
+//! magnifier, right-side annotation toolbar, bottom action bar, and the imgbb
+//! upload flow (API-key dialog → compression → upload with progress).
+
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align2, Area, Button, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
+    Label, LayerId, Margin, Order, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
+    TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel,
+};
+use image::RgbaImage;
+
+use crate::annotate::{self, Annotation};
+use crate::capture::{self, Capture};
+use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT};
+use crate::icons::{self, Icon};
+use crate::imgbb::{self, PreparedSummary, Stage, UploadEvent, UploadFailure, UploadJob, UploadSuccess};
+use crate::qa::QaRuntime;
+use crate::secrets;
+use crate::selection::{self, Handle, SelRect};
+use crate::settings::{self, Settings};
+use crate::theme::{self, DARK};
+
+const BTN: f32 = 40.0;
+const PAD: f32 = 6.0;
+const GAP: f32 = 4.0;
+const TOOLBAR_W: f32 = BTN + PAD * 2.0;
+const TOOLBAR_H: f32 = PAD * 2.0 + 8.0 * BTN + 8.0 * GAP + 1.0;
+const ACTIONBAR_W: f32 = PAD * 2.0 + 6.0 * BTN + 6.0 * GAP + 1.0;
+const ACTIONBAR_H: f32 = BTN + PAD * 2.0;
+const CARD_W: f32 = 380.0;
+const EDGE: f32 = 8.0;
+const BAR_GAP: f32 = 12.0;
+const HANDLE_SIZE: f32 = 9.0;
+const HANDLE_HIT: f32 = 9.0;
+const MAG_HALF: i32 = 10;
+const MAG_ZOOM: f32 = 6.0;
+const ACCENT_BORDER: Color32 = Color32::from_rgb(0x3E, 0x9E, 0xFB);
+const UV_FULL: Rect = Rect { min: Pos2::new(0.0, 0.0), max: Pos2::new(1.0, 1.0) };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Pen,
+    Line,
+    Arrow,
+    Rect,
+    Text,
+}
+
+impl Tool {
+    const ALL: [Tool; 5] = [Tool::Pen, Tool::Line, Tool::Arrow, Tool::Rect, Tool::Text];
+
+    fn icon(self) -> Icon {
+        match self {
+            Tool::Pen => Icon::Pen,
+            Tool::Line => Icon::Line,
+            Tool::Arrow => Icon::Arrow,
+            Tool::Rect => Icon::Rect,
+            Tool::Text => Icon::Text,
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Tool::Pen => "Pencil",
+            Tool::Line => "Line",
+            Tool::Arrow => "Arrow",
+            Tool::Rect => "Rectangle",
+            Tool::Text => "Text",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    None,
+    Creating { start: Pos2 },
+    Moving { start: Pos2, orig: SelRect },
+    Resizing { handle: Handle, orig: SelRect },
+    Drawing { start: Pos2 },
+}
+
+struct TextSession {
+    pos: Pos2,
+    buffer: String,
+    size: f32,
+    focus: bool,
+}
+
+#[derive(Clone)]
+enum UploadUi {
+    Idle,
+    Optimizing,
+    Uploading { fraction: f32, sent: usize, total: usize },
+    Done(UploadSuccess),
+    Failed(UploadFailure),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Success,
+    Error,
+}
+
+struct Toast {
+    text: String,
+    kind: ToastKind,
+    until: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Geo {
+    canvas: Rect,
+    toolbar: Option<Rect>,
+    actionbar: Option<Rect>,
+    card: Option<Rect>,
+    palette: Option<Rect>,
+}
+
+impl Geo {
+    fn pointer_over(&self, p: Pos2) -> bool {
+        let hit = |r: Option<Rect>| r.map(|r| r.contains(p)).unwrap_or(false);
+        hit(self.toolbar) || hit(self.actionbar) || hit(self.card) || hit(self.palette)
+    }
+}
+
+enum Action {
+    SetTool(Option<Tool>),
+    TogglePalette,
+    SetInk(Color32),
+    Undo,
+    Redo,
+    Copy,
+    Upload,
+    Save,
+    CopyLink,
+    Close,
+    RetryUpload,
+    DismissError,
+    CancelUpload,
+    OpenUrl(String),
+    DialogCancel,
+    DialogSubmit,
+    DialogToggleShow,
+    OpenSettings,
+    CloseSettings,
+    ReplaceKey,
+    RemoveKey,
+    SetHotkey(String),
+    SetTheme(String),
+}
+
+pub struct YoinkApp {
+    hooks: Option<Hooks>,
+    capture: Option<Capture>,
+    capture_tex: Option<TextureHandle>,
+    selection: Option<SelRect>,
+    drag: Drag,
+    hot_handle: Option<Handle>,
+    /// `None` = Move mode (drag inside the selection to reposition it).
+    tool: Option<Tool>,
+    ink: Color32,
+    palette_open: bool,
+    annotations: Vec<Annotation>,
+    redo: Vec<Annotation>,
+    draft: Option<Annotation>,
+    text: Option<TextSession>,
+    text_rect: Option<Rect>,
+    cursor: CursorIcon,
+    api_key: Option<String>,
+    upload: UploadUi,
+    upload_rx: Option<Receiver<UploadEvent>>,
+    upload_cancel: Option<Arc<AtomicBool>>,
+    thumb_tex: Option<TextureHandle>,
+    show_key_dialog: bool,
+    settings_open: bool,
+    settings: Settings,
+    key_input: String,
+    key_error: Option<String>,
+    key_show: bool,
+    key_focus: bool,
+    toast: Option<Toast>,
+    pending_close: Option<Instant>,
+    notice: Option<String>,
+    qa: Option<QaRuntime>,
+    qa_cursor: Option<Pos2>,
+}
+
+impl YoinkApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, auto_capture: bool, qa: Option<QaRuntime>) -> Self {
+        let ctx = &cc.egui_ctx;
+        theme::apply(ctx);
+        let settings = settings::load();
+        let qa_mode = qa.is_some();
+        let api_key = if qa_mode {
+            std::env::var("YOINK_QA_API_KEY").ok()
+        } else {
+            secrets::load().map(|(k, _)| k)
+        };
+        let hooks = Some(Hooks::init(ctx, &settings.hotkey));
+
+        let mut app = YoinkApp {
+            hooks,
+            capture: None,
+            capture_tex: None,
+            selection: None,
+            drag: Drag::None,
+            hot_handle: None,
+            tool: None,
+            ink: theme::INKS[0].1,
+            palette_open: false,
+            annotations: Vec::new(),
+            redo: Vec::new(),
+            draft: None,
+            text: None,
+            text_rect: None,
+            cursor: CursorIcon::Default,
+            api_key,
+            upload: UploadUi::Idle,
+            upload_rx: None,
+            upload_cancel: None,
+            thumb_tex: None,
+            show_key_dialog: false,
+            settings_open: false,
+            settings,
+            key_input: String::new(),
+            key_error: None,
+            key_show: false,
+            key_focus: false,
+            toast: None,
+            pending_close: None,
+            notice: None,
+            qa: None,
+            qa_cursor: None,
+        };
+
+        if let Some(qa) = qa {
+            let scene = qa.scene.clone();
+            let capture = qa.build_capture();
+            app.qa = Some(qa);
+            match capture {
+                Ok(cap) => {
+                    app.begin_overlay(ctx, cap);
+                    app.apply_qa_scene(ctx, &scene);
+                }
+                Err(e) => app.set_notice(ctx, format!("QA capture failed: {e}")),
+            }
+        } else if auto_capture {
+            app.start_capture(ctx);
+        }
+        app
+    }
+
+    // -----------------------------------------------------------------------
+    // Session / window lifecycle
+    // -----------------------------------------------------------------------
+
+    fn start_capture(&mut self, ctx: &Context) {
+        if self.capture.is_some() {
+            return;
+        }
+        match capture::capture_virtual_screen() {
+            Ok(cap) => self.begin_overlay(ctx, cap),
+            Err(e) => self.set_notice(ctx, e),
+        }
+    }
+
+    fn begin_overlay(&mut self, ctx: &Context, cap: Capture) {
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [cap.width() as usize, cap.height() as usize],
+            cap.image.as_raw(),
+        );
+        let tex = ctx.load_texture("yoink-capture", color_image, TextureOptions::LINEAR);
+        let scale = cap.scale;
+        let size = Vec2::new(cap.width() as f32 / scale, cap.height() as f32 / scale);
+        let pos = Pos2::new(cap.origin.0 as f32 / scale, cap.origin.1 as f32 / scale);
+
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+
+        self.capture = Some(cap);
+        self.capture_tex = Some(tex);
+        self.reset_selection();
+        self.notice = None;
+        self.tool = None;
+        self.ink = theme::INKS[0].1;
+    }
+
+    fn reset_selection(&mut self) {
+        self.selection = None;
+        self.drag = Drag::None;
+        self.hot_handle = None;
+        self.annotations.clear();
+        self.redo.clear();
+        self.draft = None;
+        self.text = None;
+        self.text_rect = None;
+        self.palette_open = false;
+        if let Some(c) = self.upload_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.upload = UploadUi::Idle;
+        self.upload_rx = None;
+        self.thumb_tex = None;
+        self.pending_close = None;
+        self.show_key_dialog = false;
+        self.key_input.clear();
+        self.key_error = None;
+    }
+
+    fn close_overlay(&mut self, ctx: &Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.reset_selection();
+        self.settings_open = false;
+        self.capture = None;
+        self.capture_tex = None;
+        self.toast = None;
+        self.cursor = CursorIcon::Default;
+    }
+
+    fn set_notice(&mut self, ctx: &Context, msg: String) {
+        self.notice = Some(msg);
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(460.0, 210.0)));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(140.0, 140.0)));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn screen_rect(&self) -> Rect {
+        match &self.capture {
+            Some(cap) => {
+                let s = cap.scale;
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(cap.width() as f32 / s, cap.height() as f32 / s))
+            }
+            None => Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
+        }
+    }
+
+    fn to_logical(&self, p: Pos2, scale: f32) -> Pos2 {
+        Pos2::new(p.x / scale, p.y / scale)
+    }
+
+    fn to_logical_rect(&self, r: Rect, scale: f32) -> Rect {
+        Rect::from_min_max(self.to_logical(r.min, scale), self.to_logical(r.max, scale))
+    }
+
+    fn ink_rgba(&self) -> [u8; 4] {
+        [self.ink.r(), self.ink.g(), self.ink.b(), 255]
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.show_key_dialog || self.settings_open
+    }
+
+    fn upload_busy(&self) -> bool {
+        matches!(self.upload, UploadUi::Optimizing | UploadUi::Uploading { .. })
+    }
+
+    // -----------------------------------------------------------------------
+    // Geometry
+    // -----------------------------------------------------------------------
+
+    fn handles_visible(&self) -> bool {
+        match self.selection {
+            Some(sel) => {
+                !matches!(self.drag, Drag::Drawing { .. })
+                    && sel.width() >= 10.0
+                    && sel.height() >= 10.0
+            }
+            None => false,
+        }
+    }
+
+    fn card_height(&self) -> f32 {
+        match self.upload {
+            UploadUi::Idle => 0.0,
+            UploadUi::Optimizing => 76.0,
+            UploadUi::Uploading { .. } => 96.0,
+            UploadUi::Done(_) => 100.0,
+            UploadUi::Failed(_) => 116.0,
+        }
+    }
+
+    fn compute_geo(&self, screen: Rect) -> Geo {
+        let mut geo = Geo { canvas: screen, toolbar: None, actionbar: None, card: None, palette: None };
+        let Some(sel) = self.selection else { return geo };
+        let scale = self.capture.as_ref().map(|c| c.scale).unwrap_or(1.0);
+        let sel_l = self.to_logical_rect(sel.to_rect(), scale);
+
+        // Right-side annotation toolbar.
+        let tx = if sel_l.right() + BAR_GAP + TOOLBAR_W <= screen.right() - EDGE {
+            sel_l.right() + BAR_GAP
+        } else {
+            (sel_l.left() - BAR_GAP - TOOLBAR_W).max(screen.left() + EDGE)
+        };
+        let ty = (sel_l.center().y - TOOLBAR_H * 0.5)
+            .clamp(screen.top() + EDGE, (screen.bottom() - EDGE - TOOLBAR_H).max(screen.top() + EDGE));
+        let toolbar = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(TOOLBAR_W, TOOLBAR_H));
+        geo.toolbar = Some(toolbar);
+
+        // Bottom action bar.
+        let ax = (sel_l.center().x - ACTIONBAR_W * 0.5)
+            .clamp(screen.left() + EDGE, (screen.right() - EDGE - ACTIONBAR_W).max(screen.left() + EDGE));
+        let below = sel_l.bottom() + BAR_GAP;
+        let ay = if below + ACTIONBAR_H <= screen.bottom() - EDGE {
+            below
+        } else {
+            (sel_l.top() - BAR_GAP - ACTIONBAR_H).max(screen.top() + EDGE)
+        };
+        let actionbar = Rect::from_min_size(Pos2::new(ax, ay), Vec2::new(ACTIONBAR_W, ACTIONBAR_H));
+        geo.actionbar = Some(actionbar);
+
+        // Progress / result card under the action bar.
+        let ch = self.card_height();
+        if ch > 0.0 {
+            let cx = (actionbar.center().x - CARD_W * 0.5)
+                .clamp(screen.left() + EDGE, (screen.right() - EDGE - CARD_W).max(screen.left() + EDGE));
+            let below_bar = actionbar.bottom() + 8.0;
+            let cy = if below_bar + ch <= screen.bottom() - EDGE {
+                below_bar
+            } else if actionbar.top() - 8.0 - ch >= screen.top() + EDGE {
+                actionbar.top() - 8.0 - ch
+            } else {
+                (screen.bottom() - EDGE - ch).max(screen.top() + EDGE)
+            };
+            geo.card = Some(Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(CARD_W, ch)));
+        }
+
+        if self.palette_open {
+            let pw = PAD * 2.0 + 4.0 * 30.0 + 3.0 * GAP;
+            let ph = PAD * 2.0 + 2.0 * 30.0 + GAP;
+            let swatch_cy = toolbar.top() + PAD + 5.0 * (BTN + GAP) + BTN * 0.5;
+            let px = if toolbar.left() - 8.0 - pw >= screen.left() + EDGE {
+                toolbar.left() - 8.0 - pw
+            } else {
+                (toolbar.right() + 8.0).min(screen.right() - EDGE - pw)
+            };
+            let py = (swatch_cy - ph * 0.5)
+                .clamp(screen.top() + EDGE, (screen.bottom() - EDGE - ph).max(screen.top() + EDGE));
+            geo.palette = Some(Rect::from_min_size(Pos2::new(px, py), Vec2::new(pw, ph)));
+        }
+        geo
+    }
+
+    // -----------------------------------------------------------------------
+    // Input
+    // -----------------------------------------------------------------------
+
+    fn handle_keys(&mut self, ctx: &Context, _geo: &Geo) {
+        let (esc, ctrl_c, ctrl_s, ctrl_u, ctrl_z, ctrl_redo, enter) = ctx.input(|i| {
+            let ctrl = i.modifiers.command;
+            (
+                i.key_pressed(Key::Escape),
+                ctrl && i.key_pressed(Key::C),
+                ctrl && i.key_pressed(Key::S),
+                ctrl && i.key_pressed(Key::U),
+                ctrl && !i.modifiers.shift && i.key_pressed(Key::Z),
+                ctrl && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z))),
+                i.key_pressed(Key::Enter),
+            )
+        });
+
+        if self.text.is_some() {
+            if esc {
+                self.text = None;
+                self.text_rect = None;
+            }
+            return;
+        }
+
+        if self.show_key_dialog {
+            if esc {
+                self.show_key_dialog = false;
+                self.key_error = None;
+                self.key_input.clear();
+            }
+            return;
+        }
+        if self.settings_open {
+            if esc {
+                self.settings_open = false;
+                if self.selection.is_none() {
+                    self.close_overlay(ctx);
+                }
+            }
+            return;
+        }
+
+        if esc {
+            if self.palette_open {
+                self.palette_open = false;
+            } else if self.selection.is_some() {
+                self.reset_selection();
+            } else {
+                self.close_overlay(ctx);
+            }
+            return;
+        }
+        if ctrl_z {
+            self.undo();
+            return;
+        }
+        if ctrl_redo {
+            self.redo();
+            return;
+        }
+        if self.selection.is_some() {
+            if ctrl_c || enter {
+                self.copy_and_close(ctx);
+            } else if ctrl_s {
+                self.save_dialog(ctx);
+            } else if ctrl_u {
+                self.start_upload(ctx);
+            }
+        }
+    }
+
+    fn handle_pointer(&mut self, ctx: &Context, geo: &Geo) {
+        let Some(cap) = &self.capture else { return };
+        let scale = cap.scale;
+        let bounds_phys = Rect::from_min_size(Pos2::ZERO, Vec2::new(cap.width() as f32, cap.height() as f32));
+
+        let (pos, pressed, down, released) = ctx.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+            )
+        });
+
+        if self.text.is_some() {
+            if pressed {
+                if let Some(p) = pos {
+                    let inside = self.text_rect.map(|r| r.contains(p)).unwrap_or(false);
+                    if !inside {
+                        self.commit_text();
+                    }
+                }
+            }
+            return;
+        }
+
+        let Some(pos) = pos else {
+            self.hot_handle = None;
+            return;
+        };
+        let pos_phys = Pos2::new(pos.x * scale, pos.y * scale);
+        let over_chrome = geo.pointer_over(pos);
+
+        // Hover cursor & handle highlighting while idle.
+        if matches!(self.drag, Drag::None) {
+            if over_chrome {
+                self.cursor = CursorIcon::Default;
+                self.hot_handle = None;
+            } else if let Some(sel) = self.selection {
+                if let Some(h) = selection::handle_at(sel, pos_phys, HANDLE_HIT * scale) {
+                    self.cursor = h.cursor();
+                    self.hot_handle = Some(h);
+                } else if sel.contains(pos_phys) {
+                    self.cursor = match self.tool {
+                        None => CursorIcon::Move,
+                        Some(Tool::Text) => CursorIcon::Text,
+                        Some(_) => CursorIcon::Crosshair,
+                    };
+                    self.hot_handle = None;
+                } else {
+                    self.cursor = CursorIcon::Crosshair;
+                    self.hot_handle = None;
+                }
+            } else {
+                self.cursor = CursorIcon::Crosshair;
+                self.hot_handle = None;
+            }
+        }
+
+        if pressed && !over_chrome {
+            if self.palette_open {
+                self.palette_open = false;
+                return;
+            }
+            if self.pending_close.is_some() {
+                return;
+            }
+            let clamped = Pos2::new(pos_phys.x.clamp(0.0, bounds_phys.max.x), pos_phys.y.clamp(0.0, bounds_phys.max.y));
+            match self.selection {
+                None => {
+                    self.selection = Some(SelRect { x0: clamped.x, y0: clamped.y, x1: clamped.x, y1: clamped.y });
+                    self.drag = Drag::Creating { start: clamped };
+                    self.cursor = CursorIcon::Crosshair;
+                }
+                Some(sel) => {
+                    let handle = selection::handle_at(sel, pos_phys, HANDLE_HIT * scale);
+                    if let Some(h) = handle {
+                        self.drag = Drag::Resizing { handle: h, orig: sel };
+                        self.cursor = h.cursor();
+                    } else if sel.contains(pos_phys) {
+                        match self.tool {
+                            None => {
+                                self.drag = Drag::Moving { start: clamped, orig: sel };
+                                self.cursor = CursorIcon::Move;
+                            }
+                            Some(tool) => self.begin_tool(tool, clamped),
+                        }
+                    } else {
+                        // A new selection starts fresh: annotations, upload state and redo stack reset.
+                        self.annotations.clear();
+                        self.redo.clear();
+                        self.draft = None;
+                        self.cancel_upload_state();
+                        self.selection = Some(SelRect { x0: clamped.x, y0: clamped.y, x1: clamped.x, y1: clamped.y });
+                        self.drag = Drag::Creating { start: clamped };
+                        self.cursor = CursorIcon::Crosshair;
+                    }
+                }
+            }
+        }
+
+        if down {
+            let clamped = Pos2::new(pos_phys.x.clamp(0.0, bounds_phys.max.x), pos_phys.y.clamp(0.0, bounds_phys.max.y));
+            match self.drag {
+                Drag::Creating { start } => {
+                    self.selection = Some(SelRect::from_points(start, clamped));
+                }
+                Drag::Moving { start, orig } => {
+                    let next = orig.translate(clamped - start, bounds_phys);
+                    if let Some(old) = self.selection {
+                        let d = Vec2::new(next.x0 - old.x0, next.y0 - old.y0);
+                        if d != Vec2::ZERO {
+                            for a in &mut self.annotations {
+                                a.translate(d);
+                            }
+                            self.selection = Some(next);
+                        }
+                    }
+                }
+                Drag::Resizing { handle, orig } => {
+                    self.selection = Some(selection::resize(orig, handle, clamped, bounds_phys));
+                }
+                Drag::Drawing { .. } => {
+                    self.update_draft(clamped);
+                }
+                Drag::None => {}
+            }
+        }
+
+        if released {
+            match self.drag {
+                Drag::Creating { .. } => {
+                    if let Some(sel) = self.selection {
+                        if sel.width_px() < 3 || sel.height_px() < 3 {
+                            self.selection = None;
+                        }
+                    }
+                    self.drag = Drag::None;
+                }
+                Drag::Drawing { .. } => {
+                    self.commit_draft();
+                    self.drag = Drag::None;
+                }
+                Drag::Resizing { .. } | Drag::Moving { .. } => {
+                    self.drag = Drag::None;
+                }
+                Drag::None => {}
+            }
+        }
+    }
+
+    fn begin_tool(&mut self, tool: Tool, pos: Pos2) {
+        let scale = self.capture.as_ref().map(|c| c.scale).unwrap_or(1.0);
+        let width = 3.5 * scale;
+        match tool {
+            Tool::Text => {
+                self.text = Some(TextSession { pos, buffer: String::new(), size: 22.0 * scale, focus: true });
+                self.text_rect = None;
+                self.drag = Drag::None;
+            }
+            Tool::Pen => {
+                self.drag = Drag::Drawing { start: pos };
+                self.draft = Some(Annotation::Stroke { points: vec![pos], color: self.ink_rgba(), width });
+            }
+            Tool::Line => {
+                self.drag = Drag::Drawing { start: pos };
+                self.draft = Some(Annotation::Line { a: pos, b: pos, color: self.ink_rgba(), width });
+            }
+            Tool::Arrow => {
+                self.drag = Drag::Drawing { start: pos };
+                self.draft = Some(Annotation::Arrow { a: pos, b: pos, color: self.ink_rgba(), width });
+            }
+            Tool::Rect => {
+                self.drag = Drag::Drawing { start: pos };
+                self.draft = Some(Annotation::Rect {
+                    rect: SelRect { x0: pos.x, y0: pos.y, x1: pos.x, y1: pos.y },
+                    color: self.ink_rgba(),
+                    width: 3.0 * scale,
+                });
+            }
+        }
+    }
+
+    fn update_draft(&mut self, cur: Pos2) {
+        let start = match self.drag {
+            Drag::Drawing { start } => start,
+            _ => return,
+        };
+        let Some(draft) = &mut self.draft else { return };
+        match draft {
+            Annotation::Stroke { points, .. } => {
+                if let Some(last) = points.last() {
+                    if last.distance(cur) >= 1.2 {
+                        points.push(cur);
+                    }
+                }
+            }
+            Annotation::Line { b, .. } | Annotation::Arrow { b, .. } => *b = cur,
+            Annotation::Rect { rect, .. } => *rect = SelRect::from_points(start, cur),
+            Annotation::Text { .. } => {}
+        }
+    }
+
+    fn commit_draft(&mut self) {
+        let Some(draft) = self.draft.take() else { return };
+        let keep = match &draft {
+            Annotation::Stroke { points, .. } => {
+                points.len() >= 2 && polyline_length(points) > 2.0
+            }
+            Annotation::Line { a, b, .. } | Annotation::Arrow { a, b, .. } => a.distance(*b) > 3.0,
+            Annotation::Rect { rect, .. } => rect.width() > 3.0 && rect.height() > 3.0,
+            Annotation::Text { .. } => false,
+        };
+        if keep {
+            self.annotations.push(draft);
+            self.redo.clear();
+        }
+    }
+
+    fn commit_text(&mut self) {
+        let Some(t) = self.text.take() else { return };
+        self.text_rect = None;
+        let trimmed = t.buffer.trim();
+        if !trimmed.is_empty() {
+            self.annotations.push(Annotation::Text {
+                pos: t.pos,
+                text: trimmed.to_owned(),
+                size: t.size,
+                color: self.ink_rgba(),
+            });
+            self.redo.clear();
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(last) = self.annotations.pop() {
+            self.redo.push(last);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.annotations.push(next);
+        }
+    }
+
+    fn cancel_upload_state(&mut self) {
+        if let Some(c) = self.upload_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.upload_rx = None;
+        self.thumb_tex = None;
+        if self.upload_busy() || matches!(self.upload, UploadUi::Failed(_)) {
+            self.upload = UploadUi::Idle;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Export / clipboard / save / upload
+    // -----------------------------------------------------------------------
+
+    fn export_image(&self) -> Option<RgbaImage> {
+        let cap = self.capture.as_ref()?;
+        let sel = self.selection?;
+        if sel.width_px() < 2 || sel.height_px() < 2 {
+            return None;
+        }
+        let (x, y, w, h) = sel.pixel_bounds((cap.width(), cap.height()));
+        Some(annotate::render_region(&cap.image, (x, y, w, h), &self.annotations))
+    }
+
+    fn flash_and_close(&mut self, ctx: &Context, text: &str, kind: ToastKind) {
+        self.toast = Some(Toast { text: text.to_owned(), kind, until: Instant::now() + Duration::from_millis(900) });
+        self.pending_close = Some(Instant::now() + Duration::from_millis(600));
+        ctx.request_repaint_after(Duration::from_millis(600));
+    }
+
+    fn toast_error(&mut self, ctx: &Context, text: String) {
+        self.toast = Some(Toast { text, kind: ToastKind::Error, until: Instant::now() + Duration::from_millis(3200) });
+        ctx.request_repaint_after(Duration::from_millis(3200));
+    }
+
+    fn copy_and_close(&mut self, ctx: &Context) {
+        let Some(img) = self.export_image() else { return };
+        let (w, h) = img.dimensions();
+        let result = arboard::Clipboard::new().and_then(|mut clipboard| {
+            clipboard.set_image(arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: Cow::Owned(img.into_raw()),
+            })
+        });
+        match result {
+            Ok(()) => self.flash_and_close(ctx, "Copied to clipboard", ToastKind::Success),
+            Err(e) => self.toast_error(ctx, format!("Clipboard failed: {e}")),
+        }
+    }
+
+    fn save_dialog(&mut self, ctx: &Context) {
+        let Some(img) = self.export_image() else { return };
+        let (human, _) = local_timestamps();
+        let default_name = format!("Yoink_{human}.png");
+        let picked = rfd::FileDialog::new()
+            .set_title("Save screenshot")
+            .add_filter("PNG image", &["png"])
+            .set_file_name(&default_name)
+            .save_file();
+        let Some(mut path) = picked else { return };
+        if path.extension().is_none() {
+            path = path.with_extension("png");
+        }
+        match img.save(&path) {
+            Ok(()) => self.flash_and_close(ctx, "Saved", ToastKind::Success),
+            Err(e) => self.toast_error(ctx, format!("Could not save: {e}")),
+        }
+    }
+
+    fn open_key_dialog(&mut self) {
+        self.show_key_dialog = true;
+        self.key_input = String::new();
+        self.key_error = None;
+        self.key_show = false;
+        self.key_focus = true;
+        self.palette_open = false;
+    }
+
+    fn submit_key(&mut self, ctx: &Context) {
+        match imgbb::validate_api_key(&self.key_input) {
+            Err(msg) => {
+                self.key_error = Some(msg);
+                self.key_focus = true;
+            }
+            Ok(key) => match secrets::save(&key) {
+                Ok(backend) => {
+                    self.api_key = Some(key);
+                    self.show_key_dialog = false;
+                    self.key_input.clear();
+                    self.key_error = None;
+                    self.start_upload(ctx);
+                    self.toast = Some(Toast {
+                        text: format!("Key saved to {}", backend.label()),
+                        kind: ToastKind::Success,
+                        until: Instant::now() + Duration::from_millis(1400),
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(1400));
+                }
+                Err(e) => {
+                    self.key_error = Some(format!("Could not save the key: {e}"));
+                }
+            },
+        }
+    }
+
+    fn start_upload(&mut self, ctx: &Context) {
+        if matches!(self.upload, UploadUi::Optimizing | UploadUi::Uploading { .. }) || self.upload_rx.is_some() {
+            return;
+        }
+        let Some(key) = self.api_key.clone() else {
+            self.open_key_dialog();
+            return;
+        };
+        let Some(image) = self.export_image() else { return };
+        let (_, compact) = local_timestamps();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thumb = make_thumb(&image, 56);
+        self.thumb_tex = Some(ctx.load_texture(
+            "yoink-thumb",
+            egui::ColorImage::from_rgba_unmultiplied([thumb.width() as usize, thumb.height() as usize], thumb.as_raw()),
+            TextureOptions::LINEAR,
+        ));
+        let job = UploadJob {
+            image,
+            api_key: key,
+            endpoint: imgbb::endpoint(),
+            base_name: format!("yoink-{compact}"),
+            cancel: cancel.clone(),
+        };
+        self.upload_cancel = Some(cancel);
+        self.upload_rx = Some(imgbb::spawn_upload(job));
+        self.upload = UploadUi::Optimizing;
+        ctx.request_repaint();
+    }
+
+    fn pump_upload(&mut self, ctx: &Context) {
+        let Some(rx) = &self.upload_rx else { return };
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
+            match ev {
+                UploadEvent::Stage(Stage::Optimizing) => self.upload = UploadUi::Optimizing,
+                UploadEvent::Stage(Stage::Uploading) => {
+                    self.upload = UploadUi::Uploading { fraction: 0.0, sent: 0, total: 0 };
+                }
+                UploadEvent::Progress { fraction, sent, total } => {
+                    if let UploadUi::Uploading { fraction: f, sent: s, total: t } = &mut self.upload {
+                        *f = fraction;
+                        *s = sent;
+                        *t = total;
+                    }
+                }
+                UploadEvent::Done(success) => {
+                    let copied = arboard::Clipboard::new()
+                        .and_then(|mut c| c.set_text(success.url.clone()))
+                        .is_ok();
+                    self.upload = UploadUi::Done(success);
+                    self.upload_rx = None;
+                    self.upload_cancel = None;
+                    if copied {
+                        self.toast = Some(Toast {
+                            text: "Link copied to clipboard".to_owned(),
+                            kind: ToastKind::Success,
+                            until: Instant::now() + Duration::from_millis(1600),
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+                UploadEvent::Failed(failure) => {
+                    self.upload_rx = None;
+                    if failure.cancelled {
+                        self.upload = UploadUi::Idle;
+                        self.thumb_tex = None;
+                        continue;
+                    }
+                    if failure.invalid_key {
+                        self.upload = UploadUi::Idle;
+                        self.show_key_dialog = true;
+                        self.key_input = self.api_key.clone().unwrap_or_default();
+                        self.key_error = Some(failure.message);
+                        self.key_focus = true;
+                        self.key_show = false;
+                    } else {
+                        self.upload = UploadUi::Failed(failure);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if matches!(self.upload, UploadUi::Optimizing | UploadUi::Uploading { .. }) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    fn copy_link(&mut self, ctx: &Context) {
+        if let UploadUi::Done(success) = &self.upload {
+            let url = success.url.clone();
+            match arboard::Clipboard::new().and_then(|mut c| c.set_text(url)) {
+                Ok(()) => {
+                    self.toast = Some(Toast {
+                        text: "Link copied to clipboard".to_owned(),
+                        kind: ToastKind::Success,
+                        until: Instant::now() + Duration::from_millis(1400),
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(1400));
+                }
+                Err(e) => self.toast_error(ctx, format!("Clipboard failed: {e}")),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Canvas painting
+    // -----------------------------------------------------------------------
+
+    fn paint_canvas(&mut self, ctx: &Context, screen: Rect, geo: &Geo) {
+        let (Some(cap), Some(tex)) = (&self.capture, &self.capture_tex) else { return };
+        let scale = cap.scale;
+        let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::new("yoink-canvas")));
+        painter.rect_filled(screen, CornerRadius::ZERO, DARK.body);
+        painter.image(tex.id(), screen, UV_FULL, Color32::WHITE);
+
+        let dim = Color32::from_rgba_premultiplied(0, 0, 0, 100);
+        if let Some(sel) = self.selection {
+            let sel_l = self.to_logical_rect(sel.to_rect(), scale);
+            // Dim everything outside the selection.
+            painter.rect_filled(Rect::from_min_max(screen.min, Pos2::new(screen.max.x, sel_l.min.y)), CornerRadius::ZERO, dim);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(screen.min.x, sel_l.max.y), screen.max), CornerRadius::ZERO, dim);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(screen.min.x, sel_l.min.y), Pos2::new(sel_l.min.x, sel_l.max.y)),
+                CornerRadius::ZERO,
+                dim,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(sel_l.max.x, sel_l.min.y), Pos2::new(screen.max.x, sel_l.max.y)),
+                CornerRadius::ZERO,
+                dim,
+            );
+            // Redraw the selected region at full brightness.
+            let uv = Rect::from_min_max(
+                Pos2::new(sel.x0 / cap.width() as f32, sel.y0 / cap.height() as f32),
+                Pos2::new(sel.x1 / cap.width() as f32, sel.y1 / cap.height() as f32),
+            );
+            painter.image(tex.id(), sel_l, uv, Color32::WHITE);
+
+            // Annotations (clipped to the selection, like the exported image).
+            let clip = sel_l.intersect(screen);
+            {
+                let clipped = painter.with_clip_rect(clip);
+                for a in &self.annotations {
+                    paint_annotation(&clipped, a, scale);
+                }
+                if let Some(d) = &self.draft {
+                    paint_annotation(&clipped, d, scale);
+                }
+            }
+
+            // Selection border + handles.
+            painter.rect_stroke(sel_l, CornerRadius::ZERO, Stroke::new(2.0, ACCENT_BORDER), StrokeKind::Middle);
+            if self.handles_visible() {
+                for h in Handle::ALL {
+                    let c = self.to_logical(h.position(sel), scale);
+                    let hot = self.hot_handle == Some(h);
+                    let r = Rect::from_center_size(c, Vec2::splat(if hot { HANDLE_SIZE + 2.0 } else { HANDLE_SIZE }));
+                    painter.rect_filled(r, CornerRadius::same(2), Color32::WHITE);
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(2),
+                        Stroke::new(1.5, if hot { DARK.accent } else { ACCENT_BORDER }),
+                        StrokeKind::Middle,
+                    );
+                }
+            }
+
+            paint_size_badge(&painter, sel, sel_l, screen);
+
+            let show_mag = self.text.is_none()
+                && !self.palette_open
+                && !self.dialog_open()
+                && (self.qa_cursor.is_some()
+                    || matches!(self.drag, Drag::Creating { .. } | Drag::Resizing { .. })
+                    || self.selection.map(|s| s.width() < 3.0 || s.height() < 3.0).unwrap_or(false));
+            if show_mag {
+                if let Some(cursor_l) = self.cursor_logical(ctx, scale) {
+                    if !geo.pointer_over(cursor_l) {
+                        paint_magnifier(ctx, &painter, cap, cursor_l, screen, scale);
+                    }
+                }
+            }
+        } else {
+            painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 72));
+            if !self.dialog_open() {
+                paint_hint(&painter, screen, self.qa.as_ref().map(|q| q.scene.as_str()));
+            }
+        }
+
+        if self.dialog_open() {
+            painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 136));
+        }
+    }
+
+    fn cursor_logical(&self, ctx: &Context, scale: f32) -> Option<Pos2> {
+        if let Some(q) = self.qa_cursor {
+            return Some(Pos2::new(q.x / scale, q.y / scale));
+        }
+        ctx.input(|i| i.pointer.latest_pos())
+    }
+
+    // -----------------------------------------------------------------------
+    // Chrome painting (toolbar, action bar, palette, card, dialog, toast)
+    // -----------------------------------------------------------------------
+
+    fn paint_chrome(&mut self, ctx: &Context, geo: &Geo, _screen: Rect) {
+        let mut actions: Vec<Action> = Vec::new();
+        let elapsed = ctx.input(|i| i.time) as f32;
+
+        if let Some(toolbar) = geo.toolbar {
+            Area::new(Id::new("yoink-toolbar"))
+                .order(Order::Foreground)
+                .fixed_pos(toolbar.min)
+                .show(ctx, |ui| {
+                    theme::popover_frame(PAD as i8).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, GAP);
+                        ui.set_width(BTN);
+                        ui.vertical(|ui| {
+                            for tool in Tool::ALL {
+                                let active = self.tool == Some(tool);
+                                if icon_button(ui, tool.icon(), active, true, tool.tooltip()).clicked() {
+                                    actions.push(Action::SetTool(if active { None } else { Some(tool) }));
+                                }
+                            }
+                            // Current ink swatch.
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(BTN), Sense::click());
+                            if self.palette_open {
+                                ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), DARK.accent_muted);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), Color32::from_white_alpha(18));
+                            }
+                            icons::paint_swatch(ui.painter(), rect, self.ink);
+                            if resp.on_hover_text("Color").clicked() {
+                                actions.push(Action::TogglePalette);
+                            }
+                            // Separator.
+                            let (sep, _) = ui.allocate_exact_size(Vec2::new(BTN, 1.0), Sense::hover());
+                            ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, DARK.border_emphasized));
+                            // Undo / redo.
+                            let can_undo = !self.annotations.is_empty();
+                            if icon_button(ui, Icon::Undo, false, can_undo, "Undo  Ctrl+Z").clicked() {
+                                actions.push(Action::Undo);
+                            }
+                            let can_redo = !self.redo.is_empty();
+                            if icon_button(ui, Icon::Redo, false, can_redo, "Redo  Ctrl+Y").clicked() {
+                                actions.push(Action::Redo);
+                            }
+                        });
+                    });
+                });
+        }
+
+        if let Some(actionbar) = geo.actionbar {
+            let link_enabled = matches!(self.upload, UploadUi::Done(_));
+            let busy = self.upload_busy();
+            Area::new(Id::new("yoink-actionbar"))
+                .order(Order::Foreground)
+                .fixed_pos(actionbar.min)
+                .show(ctx, |ui| {
+                    theme::popover_frame(PAD as i8).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(GAP, 0.0);
+                        ui.horizontal(|ui| {
+                            if icon_button(ui, Icon::Copy, false, true, "Copy  Ctrl+C").clicked() {
+                                actions.push(Action::Copy);
+                            }
+                            if upload_button(ui, busy, elapsed).clicked() && !busy {
+                                actions.push(Action::Upload);
+                            }
+                            if icon_button(ui, Icon::Save, false, true, "Save as PNG  Ctrl+S").clicked() {
+                                actions.push(Action::Save);
+                            }
+                            if icon_button(ui, Icon::Link, false, link_enabled, "Copy link").clicked() {
+                                actions.push(Action::CopyLink);
+                            }
+                            let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, BTN), Sense::hover());
+                            ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, DARK.border_emphasized));
+                            if icon_button(ui, Icon::Settings, false, true, "Settings").clicked() {
+                                actions.push(Action::OpenSettings);
+                            }
+                            if icon_button(ui, Icon::Close, false, true, "Close  Esc").clicked() {
+                                actions.push(Action::Close);
+                            }
+                        });
+                    });
+                });
+        }
+
+        if let Some(palette) = geo.palette {
+            Area::new(Id::new("yoink-palette"))
+                .order(Order::Foreground)
+                .fixed_pos(palette.min)
+                .show(ctx, |ui| {
+                    theme::popover_frame(PAD as i8).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                        for row in 0..2 {
+                            ui.horizontal(|ui| {
+                                for col in 0..4 {
+                                    let (name, color) = theme::INKS[row * 4 + col];
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                    let c = rect.center();
+                                    if resp.hovered() {
+                                        ui.painter().circle_filled(c, 14.5, Color32::from_white_alpha(22));
+                                    }
+                                    ui.painter().circle_filled(c, 10.5, color);
+                                    ui.painter().circle_stroke(c, 10.5, Stroke::new(1.0, Color32::from_black_alpha(48)));
+                                    if self.ink == color {
+                                        ui.painter().circle_stroke(c, 14.0, Stroke::new(2.0, DARK.text_accent));
+                                    }
+                                    if resp.on_hover_text(name).clicked() {
+                                        actions.push(Action::SetInk(color));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+        }
+
+        if let Some(card) = geo.card {
+            self.paint_card(ctx, card, elapsed, &mut actions);
+        }
+
+        if self.settings_open {
+            self.paint_settings_dialog(ctx, &mut actions);
+        }
+
+        if self.show_key_dialog {
+            self.paint_key_dialog(ctx, &mut actions);
+        }
+
+        // Toast chip (bottom center) for transient confirmations.
+        if let Some(toast) = &self.toast {
+            if Instant::now() < toast.until && self.pending_close.is_none() {
+                let text = toast.text.clone();
+                let kind = toast.kind;
+                let (color, icon) = match kind {
+                    ToastKind::Success => (DARK.success_text, Icon::Check),
+                    ToastKind::Error => (DARK.error_text, Icon::Warn),
+                };
+                Area::new(Id::new("yoink-toast"))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
+                    .show(ctx, |ui| {
+                        theme::chip_frame(10, 8).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                icons::paint(ui.painter(), icon, r, color);
+                                ui.label(RichText::new(&text).size(12.5).color(DARK.text_primary));
+                            });
+                        });
+                    });
+            }
+        }
+
+        // Close-confirmation chip while the overlay fades out after Copy / Save.
+        if let Some(toast) = &self.toast {
+            if self.pending_close.is_some() && Instant::now() < toast.until {
+                let text = toast.text.clone();
+                Area::new(Id::new("yoink-toast-close"))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        theme::chip_frame(14, 10).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                icons::paint(ui.painter(), Icon::Check, r, DARK.success_text);
+                                ui.label(RichText::new(&text).size(14.0).color(DARK.text_primary));
+                            });
+                        });
+                    });
+            }
+        }
+
+        self.apply_actions(ctx, actions);
+    }
+
+    fn paint_card(&mut self, ctx: &Context, rect: Rect, elapsed: f32, actions: &mut Vec<Action>) {
+        let state = self.upload.clone();
+        let thumb = self.thumb_tex.clone();
+        Area::new(Id::new("yoink-card"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                theme::popover_frame(12).show(ui, |ui| {
+                    ui.set_width(rect.width() - 24.0);
+                    ui.set_min_height(rect.height() - 24.0);
+                    match state {
+                        UploadUi::Optimizing => {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                icons::paint_spinner_at(ui.painter(), r.center(), 8.0, 2.2, DARK.text_accent, elapsed);
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Optimizing image…")
+                                        .font(FontId::new(14.0, theme::semibold()))
+                                        .color(DARK.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if link_button(ui, "Cancel").clicked() {
+                                        actions.push(Action::CancelUpload);
+                                    }
+                                });
+                            });
+                            ui.label(
+                                RichText::new("Encoding PNG and checking it fits imgbb's 32 MB limit")
+                                    .size(12.0)
+                                    .color(DARK.text_secondary),
+                            );
+                        }
+                        UploadUi::Uploading { fraction, sent, total } => {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                icons::paint_spinner_at(ui.painter(), r.center(), 7.2, 2.2, DARK.text_accent, elapsed);
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Uploading to imgbb…")
+                                        .font(FontId::new(14.0, theme::semibold()))
+                                        .color(DARK.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if link_button(ui, "Cancel").clicked() {
+                                        actions.push(Action::CancelUpload);
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                            ui.painter().rect_filled(bar, CornerRadius::same(3), Color32::from_white_alpha(26));
+                            let w = (bar.width() * fraction.clamp(0.0, 1.0)).clamp(6.0, bar.width());
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar.min, Vec2::new(w, bar.height())),
+                                CornerRadius::same(3),
+                                DARK.text_accent,
+                            );
+                            ui.add_space(6.0);
+                            let detail = if total > 0 {
+                                format!(
+                                    "{}% · {} of {}",
+                                    (fraction * 100.0).round() as u32,
+                                    imgbb::format_bytes(sent),
+                                    imgbb::format_bytes(total)
+                                )
+                            } else {
+                                format!("{}%", (fraction * 100.0).round() as u32)
+                            };
+                            ui.label(RichText::new(detail).size(12.0).color(DARK.text_secondary));
+                        }
+                        UploadUi::Done(success) => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                if let Some(tex) = &thumb {
+                                    let ts = tex.size_vec2();
+                                    let target_h = 58.0;
+                                    let w = (ts.x * target_h / ts.y.max(1.0)).clamp(40.0, 110.0);
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(w, target_h), Sense::hover());
+                                    ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(140));
+                                    ui.painter().image(tex.id(), r, UV_FULL, Color32::WHITE);
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        CornerRadius::same(6),
+                                        Stroke::new(1.0, DARK.border_emphasized),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                        ui.painter().circle_filled(r.center(), 10.0, Color32::from_rgb(0x0B, 0x99, 0x1F));
+                                        icons::paint(ui.painter(), Icon::Check, r.shrink(4.0), Color32::WHITE);
+                                        ui.label(
+                                            RichText::new("Uploaded to imgbb")
+                                                .font(FontId::new(14.0, theme::semibold()))
+                                                .color(DARK.text_primary),
+                                        );
+                                    });
+                                    let mut meta = format!(
+                                        "{} · {}×{}",
+                                        imgbb::format_bytes(success.prepared.bytes),
+                                        success.prepared.width,
+                                        success.prepared.height
+                                    );
+                                    if success.prepared.original_bytes > success.prepared.bytes * 12 / 10 {
+                                        let saved = (1.0
+                                            - success.prepared.bytes as f32 / success.prepared.original_bytes as f32)
+                                            * 100.0;
+                                        meta.push_str(&format!(
+                                            " · {} → −{:.0}%",
+                                            imgbb::format_bytes(success.prepared.original_bytes),
+                                            saved
+                                        ));
+                                    }
+                                    ui.label(RichText::new(meta).size(12.0).color(DARK.text_secondary));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                        let link = ui.add(
+                                            Label::new(RichText::new(&success.url).size(12.5).color(DARK.text_accent))
+                                                .sense(Sense::click())
+                                                .truncate(),
+                                        );
+                                        if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                            actions.push(Action::OpenUrl(success.viewer_url.clone()));
+                                        }
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(r, CornerRadius::same(4), Color32::from_white_alpha(18));
+                                        }
+                                        icons::paint(
+                                            ui.painter(),
+                                            Icon::External,
+                                            r.shrink(2.0),
+                                            if resp.hovered() { DARK.text_accent } else { DARK.text_secondary },
+                                        );
+                                        if resp.on_hover_text("Open in browser").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                            actions.push(Action::OpenUrl(success.viewer_url.clone()));
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new("Link copied to clipboard")
+                                            .size(12.0)
+                                            .color(DARK.success_text),
+                                    );
+                                });
+                            });
+                        }
+                        UploadUi::Failed(failure) => {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 11.0, Color32::from_rgb(0xE3, 0x19, 0x3B));
+                                icons::paint(ui.painter(), Icon::Warn, r.shrink(5.0), Color32::WHITE);
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Upload failed")
+                                        .font(FontId::new(14.0, theme::semibold()))
+                                        .color(DARK.text_primary),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.add(Label::new(RichText::new(&failure.message).size(12.5).color(DARK.error_text)));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let retry = ui.add(
+                                    Button::new(RichText::new("Try again").size(12.5).color(Color32::WHITE))
+                                        .fill(DARK.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                        .min_size(Vec2::new(92.0, 30.0)),
+                                );
+                                if retry.clicked() {
+                                    actions.push(Action::RetryUpload);
+                                }
+                                let dismiss = ui.add(
+                                    Button::new(RichText::new("Dismiss").size(12.5).color(DARK.text_secondary))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0, DARK.border_control))
+                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                        .min_size(Vec2::new(78.0, 30.0)),
+                                );
+                                if dismiss.clicked() {
+                                    actions.push(Action::DismissError);
+                                }
+                            });
+                        }
+                        UploadUi::Idle => {}
+                    }
+                });
+            });
+    }
+
+    fn paint_settings_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let light = settings::resolve_theme(&self.settings.theme) == "light";
+        let pal = if light { theme::LIGHT } else { theme::DARK };
+        let hooks_err = self.hooks.as_ref().and_then(|h| h.last_error.clone());
+        let registered = self.hooks.as_ref().map(|h| h.hotkeys.join(" + ")).unwrap_or_default();
+        let has_key = self.api_key.is_some();
+        Area::new(Id::new("yoink-settings-dialog"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.border_emphasized))
+                    .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
+                    .shadow(if light { theme::elevation::high_light() } else { theme::elevation::high_dark() })
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(468.0);
+                        ui.label(
+                            RichText::new("Settings")
+                                .font(FontId::new(theme::FS_H2, theme::semibold()))
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(r"Yoink lives in the system tray and saves these preferences to %APPDATA%\Yoink.")
+                                    .size(13.0)
+                                    .color(pal.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(18.0);
+
+                        section_label(ui, pal, "Capture hotkey");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for (id, label) in settings::HOTKEY_PRESETS {
+                                if pal_chip(ui, pal, label, self.settings.hotkey == id).clicked() {
+                                    actions.push(Action::SetHotkey(id.to_owned()));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let (status, status_color) = if let Some(err) = hooks_err {
+                            (format!("{err}. Another app or Windows may already own that key."), pal.error_text)
+                        } else if registered.is_empty() {
+                            ("No capture hotkey is active — use the tray icon instead.".to_owned(), pal.error_text)
+                        } else {
+                            (format!("Active: {registered}"), pal.text_secondary)
+                        };
+                        ui.add(Label::new(RichText::new(status).size(12.0).color(status_color)).wrap());
+                        ui.add_space(18.0);
+
+                        section_label(ui, pal, "imgbb API key");
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if has_key {
+                                "A key is saved. New uploads use it right away."
+                            } else {
+                                "No key saved yet — Yoink asks for one on your first upload."
+                            })
+                            .size(13.0)
+                            .color(pal.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if pal_button(ui, pal, "Replace key…", false, true).clicked() {
+                                actions.push(Action::ReplaceKey);
+                            }
+                            if pal_button(ui, pal, "Remove key", false, has_key).clicked() {
+                                actions.push(Action::RemoveKey);
+                            }
+                        });
+                        ui.add_space(18.0);
+
+                        section_label(ui, pal, "Appearance");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for (id, label) in settings::THEME_PRESETS {
+                                if pal_chip(ui, pal, label, self.settings.theme == id).clicked() {
+                                    actions.push(Action::SetTheme(id.to_owned()));
+                                }
+                            }
+                        });
+                        ui.add_space(20.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pal_button(ui, pal, "Done", true, true).clicked() {
+                                actions.push(Action::CloseSettings);
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn paint_key_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let mut submit = false;
+        Area::new(Id::new("yoink-key-dialog"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(DARK.popover)
+                    .stroke(Stroke::new(1.0, DARK.border_emphasized))
+                    .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
+                    .shadow(theme::elevation::high_dark())
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(408.0);
+                        ui.label(
+                            RichText::new("Connect imgbb")
+                                .font(FontId::new(theme::FS_H2, theme::semibold()))
+                                .color(DARK.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(
+                                    "Yoink uploads screenshots to imgbb and puts the link on your clipboard. Paste your free API key below — it's stored in Windows Credential Manager and never leaves this PC.",
+                                )
+                                .size(13.0)
+                                .color(DARK.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("imgbb API key")
+                                .font(FontId::new(12.0, theme::semibold()))
+                                .color(DARK.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        let mut enter_pressed = false;
+                        Frame::new()
+                            .fill(Color32::from_rgb(0x17, 0x17, 0x1A))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if self.key_error.is_some() { DARK.error_border } else { DARK.border_control },
+                            ))
+                            .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let edit = TextEdit::singleline(&mut self.key_input)
+                                        .password(!self.key_show)
+                                        .hint_text(RichText::new("Paste your API key").color(DARK.text_disabled))
+                                        .font(FontId::new(14.0, egui::FontFamily::Proportional))
+                                        .text_color(DARK.text_primary)
+                                        .frame(Frame::NONE)
+                                        .desired_width(ui.available_width() - 58.0);
+                                    let resp = ui.add(edit);
+                                    if self.key_focus {
+                                        resp.request_focus();
+                                        self.key_focus = false;
+                                    }
+                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        enter_pressed = true;
+                                    }
+                                    let toggle = ui.add(
+                                        Button::new(
+                                            RichText::new(if self.key_show { "Hide" } else { "Show" })
+                                                .size(12.0)
+                                                .color(DARK.text_accent),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(theme::radius::INNER)),
+                                    );
+                                    if toggle.clicked() {
+                                        actions.push(Action::DialogToggleShow);
+                                        self.key_focus = true;
+                                    }
+                                });
+                            });
+                        if let Some(err) = &self.key_error {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                icons::paint(ui.painter(), Icon::Warn, r, DARK.error_text);
+                                ui.add(Label::new(RichText::new(err).size(12.0).color(DARK.error_text)).wrap());
+                            });
+                        }
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            let link = ui.add(
+                                Label::new(
+                                    RichText::new("Get a free API key")
+                                        .size(12.5)
+                                        .color(DARK.text_accent),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                actions.push(Action::OpenUrl("https://api.imgbb.com/".to_owned()));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let save = ui.add(
+                                    Button::new(RichText::new("Save & upload").size(13.0).color(Color32::WHITE))
+                                        .fill(DARK.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                        .min_size(Vec2::new(124.0, 36.0)),
+                                );
+                                if save.clicked() {
+                                    submit = true;
+                                }
+                                let cancel = ui.add(
+                                    Button::new(RichText::new("Cancel").size(13.0).color(DARK.text_primary))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0, DARK.border_control))
+                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                        .min_size(Vec2::new(88.0, 36.0)),
+                                );
+                                if cancel.clicked() {
+                                    actions.push(Action::DialogCancel);
+                                }
+                            });
+                        });
+                        if enter_pressed {
+                            submit = true;
+                        }
+                    });
+            });
+        if submit {
+            actions.push(Action::DialogSubmit);
+        }
+    }
+
+    fn apply_actions(&mut self, ctx: &Context, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::SetTool(tool) => {
+                    self.tool = tool;
+                    self.palette_open = false;
+                }
+                Action::TogglePalette => self.palette_open = !self.palette_open,
+                Action::SetInk(color) => {
+                    self.ink = color;
+                    self.palette_open = false;
+                }
+                Action::Undo => self.undo(),
+                Action::Redo => self.redo(),
+                Action::Copy => self.copy_and_close(ctx),
+                Action::Upload => self.start_upload(ctx),
+                Action::Save => self.save_dialog(ctx),
+                Action::CopyLink => self.copy_link(ctx),
+                Action::Close => self.close_overlay(ctx),
+                Action::RetryUpload => self.start_upload(ctx),
+                Action::DismissError => self.upload = UploadUi::Idle,
+                Action::CancelUpload => self.cancel_upload_state(),
+                Action::OpenUrl(url) => {
+                    let _ = open::that_detached(url);
+                }
+                Action::DialogCancel => {
+                    self.show_key_dialog = false;
+                    self.key_error = None;
+                    self.key_input.clear();
+                }
+                Action::DialogSubmit => self.submit_key(ctx),
+                Action::DialogToggleShow => self.key_show = !self.key_show,
+                Action::OpenSettings => {
+                    self.settings_open = true;
+                    self.palette_open = false;
+                }
+                Action::CloseSettings => {
+                    self.settings_open = false;
+                    if self.selection.is_none() {
+                        self.close_overlay(ctx);
+                    }
+                }
+                Action::ReplaceKey => {
+                    self.show_key_dialog = true;
+                    self.key_input = String::new();
+                    self.key_error = None;
+                    self.key_show = false;
+                    self.key_focus = true;
+                }
+                Action::RemoveKey => {
+                    self.api_key = None;
+                    let _ = secrets::delete();
+                    self.toast = Some(Toast {
+                        text: "Saved imgbb key removed".to_owned(),
+                        kind: ToastKind::Success,
+                        until: Instant::now() + Duration::from_millis(1500),
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(1500));
+                }
+                Action::SetHotkey(id) => {
+                    self.settings.hotkey = id.clone();
+                    let _ = settings::save(&self.settings);
+                    if let Some(hooks) = &mut self.hooks {
+                        hooks.apply_hotkey(&id);
+                    }
+                }
+                Action::SetTheme(id) => {
+                    self.settings.theme = id.clone();
+                    let _ = settings::save(&self.settings);
+                }
+            }
+        }
+    }
+
+    fn poll_hooks(&mut self, ctx: &Context) {
+        let Some(hooks) = &self.hooks else { return };
+        let actions = hooks.poll();
+        let requested = hooks.capture_flag.swap(false, Ordering::SeqCst);
+        let mut capture = requested && self.capture.is_none();
+        for action in actions {
+            match action.as_str() {
+                MENU_CAPTURE => capture = true,
+                MENU_SETTINGS => {
+                    if self.capture.is_none() {
+                        self.start_capture(ctx);
+                    }
+                    if self.capture.is_some() {
+                        self.settings_open = true;
+                        self.palette_open = false;
+                    }
+                }
+                MENU_FORGET_KEY => {
+                    self.api_key = None;
+                    let _ = secrets::delete();
+                }
+                MENU_QUIT => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => {}
+            }
+        }
+        if capture && self.capture.is_none() {
+            self.start_capture(ctx);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // QA scenes
+    // -----------------------------------------------------------------------
+
+    fn apply_qa_scene(&mut self, ctx: &Context, scene: &str) {
+        let Some(cap) = &self.capture else { return };
+        let scale = cap.scale;
+        let (w, h) = (cap.width() as f32, cap.height() as f32);
+        let sel = SelRect::from_xywh(
+            (w * 0.27).round(),
+            (h * 0.29).round(),
+            612.0_f32.min(w * 0.58),
+            271.0_f32.min(h * 0.44),
+        );
+        let base = || -> Vec<Annotation> { qa_annotations(sel, scale) };
+        let paint_scene = |app: &mut YoinkApp| {
+            app.selection = Some(sel);
+            app.annotations = base();
+            app.tool = Some(Tool::Pen);
+        };
+        match scene {
+            "hint" => {
+                self.selection = None;
+            }
+            "select" => {
+                self.selection = Some(sel);
+                self.tool = None;
+                self.qa_cursor = Some(Pos2::new(sel.x0 + 322.0 * scale, sel.y0 + 148.0 * scale));
+            }
+            "annotate" | "live" => paint_scene(self),
+            "palette" => {
+                paint_scene(self);
+                self.palette_open = true;
+            }
+            "optimizing" => {
+                paint_scene(self);
+                self.upload = UploadUi::Optimizing;
+            }
+            "uploading" => {
+                paint_scene(self);
+                self.upload = UploadUi::Uploading { fraction: 0.62, sent: 486_000, total: 784_000 };
+            }
+            "uploaded" => {
+                paint_scene(self);
+                if let Some(img) = self.export_image() {
+                    let thumb = make_thumb(&img, 56);
+                    self.thumb_tex = Some(ctx.load_texture(
+                        "yoink-thumb",
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [thumb.width() as usize, thumb.height() as usize],
+                            thumb.as_raw(),
+                        ),
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                self.upload = UploadUi::Done(UploadSuccess {
+                    url: "https://i.ibb.co/7kQ2mXy/yoink-capture.png".to_owned(),
+                    viewer_url: "https://ibb.co/7kQ2mXy".to_owned(),
+                    delete_url: Some("https://ibb.co/delete/7kQ2mXy".to_owned()),
+                    prepared: PreparedSummary {
+                        bytes: 312_400,
+                        original_bytes: 2_180_000,
+                        width: sel.width_px(),
+                        height: sel.height_px(),
+                        mime: "image/jpeg",
+                        quality: Some(92),
+                        notes: vec![],
+                    },
+                    elapsed_ms: 1240,
+                });
+            }
+            "apikey" => {
+                paint_scene(self);
+                self.show_key_dialog = true;
+                self.key_input = String::new();
+                self.key_error = None;
+                self.key_focus = false;
+            }
+            "keyerror" => {
+                paint_scene(self);
+                self.show_key_dialog = true;
+                self.key_input = "not-a-real-key".to_owned();
+                self.key_error = Some("Invalid API v1 key. Check it and try again.".to_owned());
+                self.key_focus = false;
+            }
+            "error" => {
+                paint_scene(self);
+                self.upload = UploadUi::Failed(UploadFailure {
+                    message: "Couldn't reach imgbb. Check your internet connection and try again.".to_owned(),
+                    invalid_key: false,
+                    status: None,
+                    cancelled: false,
+                });
+            }
+            "settings" => {
+                paint_scene(self);
+                self.settings_open = true;
+            }
+            "settings-light" => {
+                paint_scene(self);
+                self.settings.theme = "light".to_owned();
+                self.settings_open = true;
+            }
+            "uploading-live" => {
+                paint_scene(self);
+            }
+            _ => paint_scene(self),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helper functions
+// ---------------------------------------------------------------------------
+
+fn qa_annotations(sel: SelRect, scale: f32) -> Vec<Annotation> {
+    let red = rgba(theme::INKS[0].1);
+    let amber = rgba(theme::INKS[1].1);
+    let green = rgba(theme::INKS[2].1);
+    let blue = rgba(theme::INKS[3].1);
+    let a = Pos2::new(sel.x0 + 64.0 * scale, sel.y1 - 56.0 * scale);
+    let b = Pos2::new(sel.x0 + 232.0 * scale, sel.y0 + 76.0 * scale);
+    let mut pen = Vec::new();
+    for i in 0..=12 {
+        let t = i as f32 / 12.0;
+        pen.push(Pos2::new(
+            sel.x1 - 196.0 * scale + t * 150.0 * scale,
+            sel.y1 - 62.0 * scale + (t * 15.0).sin() * 15.0 * scale,
+        ));
+    }
+    vec![
+        Annotation::Rect {
+            rect: SelRect::from_xywh(sel.x1 - 196.0 * scale, sel.y0 + 34.0 * scale, 150.0 * scale, 88.0 * scale),
+            color: blue,
+            width: 3.0 * scale,
+        },
+        Annotation::Arrow { a, b, color: red, width: 3.5 * scale },
+        Annotation::Stroke { points: pen, color: amber, width: 3.5 * scale },
+        Annotation::Text {
+            pos: Pos2::new(sel.x0 + 56.0 * scale, sel.y0 + 30.0 * scale),
+            text: "Ship it".to_owned(),
+            size: 28.0 * scale,
+            color: green,
+        },
+    ]
+}
+
+fn rgba(c: Color32) -> [u8; 4] {
+    [c.r(), c.g(), c.b(), 255]
+}
+
+fn polyline_length(points: &[Pos2]) -> f32 {
+    points.windows(2).map(|w| w[0].distance(w[1])).sum()
+}
+
+fn icon_button(ui: &mut Ui, icon: Icon, active: bool, enabled: bool, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(BTN), Sense::click());
+    let hovered = resp.hovered() && enabled;
+    let bg = if active {
+        DARK.accent_muted
+    } else if hovered {
+        Color32::from_white_alpha(18)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), bg);
+    }
+    let fg = if !enabled {
+        DARK.text_disabled
+    } else if active {
+        DARK.text_accent
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        DARK.text_primary
+    };
+    icons::paint(ui.painter(), icon, Rect::from_center_size(rect.center(), Vec2::splat(21.0)), fg);
+    let resp = resp.on_hover_text(tooltip);
+    if hovered && enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn upload_button(ui: &mut Ui, busy: bool, elapsed: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(BTN), Sense::click());
+    let hovered = resp.hovered() && !busy;
+    let bg = if busy {
+        Color32::from_rgba_premultiplied(0x01, 0x4A, 0x96, 0xFF)
+    } else if hovered {
+        Color32::from_rgb(0x1A, 0x80, 0xEE)
+    } else {
+        DARK.accent
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), bg);
+    icons::paint(ui.painter(), Icon::Upload, Rect::from_center_size(rect.center(), Vec2::splat(20.0)), Color32::WHITE);
+    if busy {
+        icons::paint_spinner_at(ui.painter(), rect.center(), 17.0, 2.0, Color32::from_white_alpha(235), elapsed);
+    }
+    let resp = resp.on_hover_text(if busy { "Uploading…" } else { "Upload to imgbb  Ctrl+U" });
+    if hovered {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn make_thumb(img: &RgbaImage, height: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if h <= height || h == 0 {
+        return img.clone();
+    }
+    let nw = ((w as f32 * height as f32 / h as f32).round() as u32).max(1);
+    image::imageops::resize(img, nw, height, image::imageops::FilterType::Triangle)
+}
+
+fn link_button(ui: &mut Ui, label: &str) -> Response {
+    let r = ui.add(
+        Button::new(RichText::new(label).size(12.5).color(DARK.text_accent))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(theme::radius::INNER)),
+    );
+    if r.hovered() {
+        r.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        r
+    }
+}
+
+fn section_label(ui: &mut Ui, pal: theme::Palette, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(FontId::new(12.0, theme::semibold()))
+            .color(pal.text_secondary),
+    );
+}
+
+fn pal_chip(ui: &mut Ui, pal: theme::Palette, label: &str, selected: bool) -> Response {
+    let btn = Button::new(
+        RichText::new(label)
+            .size(13.0)
+            .color(if selected { pal.text_accent } else { pal.text_primary }),
+    )
+    .fill(if selected { pal.accent_muted } else { Color32::TRANSPARENT })
+    .stroke(Stroke::new(1.0, if selected { pal.accent } else { pal.border_control }))
+    .corner_radius(CornerRadius::same(17))
+    .min_size(Vec2::new(0.0, 34.0));
+    let r = ui.add(btn);
+    if r.hovered() {
+        r.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        r
+    }
+}
+
+fn pal_button(ui: &mut Ui, pal: theme::Palette, label: &str, primary: bool, enabled: bool) -> Response {
+    let (fill, stroke, color) = if !enabled {
+        (pal.muted, Stroke::new(1.0, pal.border_emphasized), pal.text_disabled)
+    } else if primary {
+        (pal.accent, Stroke::NONE, Color32::WHITE)
+    } else {
+        (Color32::TRANSPARENT, Stroke::new(1.0, pal.border_control), pal.text_primary)
+    };
+    let btn = Button::new(RichText::new(label).size(13.0).color(color))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+        .min_size(Vec2::new(0.0, 36.0));
+    let r = ui.add_enabled(enabled, btn);
+    if r.hovered() && enabled {
+        r.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        r
+    }
+}
+
+fn paint_annotation(painter: &egui::Painter, ann: &Annotation, scale: f32) {
+    match ann {
+        Annotation::Stroke { points, color, width } => {
+            let col = Color32::from_rgba_premultiplied(color[0], color[1], color[2], color[3]);
+            let w = *width / scale;
+            let pts: Vec<Pos2> = points.iter().map(|p| Pos2::new(p.x / scale, p.y / scale)).collect();
+            if pts.is_empty() {
+                return;
+            }
+            if pts.len() == 1 {
+                painter.circle_filled(pts[0], w * 0.5, col);
+                return;
+            }
+            painter.add(Shape::line(pts.clone(), Stroke::new(w, col)));
+            for p in &pts {
+                painter.circle_filled(*p, w * 0.5, col);
+            }
+        }
+        Annotation::Line { a, b, color, width } => {
+            let col = Color32::from_rgba_premultiplied(color[0], color[1], color[2], color[3]);
+            let w = *width / scale;
+            let pa = Pos2::new(a.x / scale, a.y / scale);
+            let pb = Pos2::new(b.x / scale, b.y / scale);
+            painter.line_segment([pa, pb], Stroke::new(w, col));
+            painter.circle_filled(pa, w * 0.5, col);
+            painter.circle_filled(pb, w * 0.5, col);
+        }
+        Annotation::Arrow { a, b, color, width } => {
+            let col = Color32::from_rgba_premultiplied(color[0], color[1], color[2], color[3]);
+            let w = *width / scale;
+            let pa = Pos2::new(a.x / scale, a.y / scale);
+            let pb = Pos2::new(b.x / scale, b.y / scale);
+            painter.line_segment([pa, pb], Stroke::new(w, col));
+            painter.circle_filled(pa, w * 0.5, col);
+            if let Some((h1, h2)) = annotate::arrow_head_points((a.x, a.y), (b.x, b.y), *width) {
+                let p1 = Pos2::new(h1.0 / scale, h1.1 / scale);
+                let p2 = Pos2::new(h2.0 / scale, h2.1 / scale);
+                painter.line_segment([pb, p1], Stroke::new(w, col));
+                painter.line_segment([pb, p2], Stroke::new(w, col));
+                painter.circle_filled(p1, w * 0.5, col);
+                painter.circle_filled(p2, w * 0.5, col);
+            }
+        }
+        Annotation::Rect { rect, color, width } => {
+            let col = Color32::from_rgba_premultiplied(color[0], color[1], color[2], color[3]);
+            let w = *width / scale;
+            let r = Rect::from_min_max(
+                Pos2::new(rect.x0 / scale, rect.y0 / scale),
+                Pos2::new(rect.x1 / scale, rect.y1 / scale),
+            );
+            let corner = ((w * 0.5 + 1.0).round() as u8).min(20);
+            painter.rect_stroke(r, CornerRadius::same(corner), Stroke::new(w, col), StrokeKind::Middle);
+        }
+        Annotation::Text { pos, text, size, color } => {
+            let col = Color32::from_rgba_premultiplied(color[0], color[1], color[2], color[3]);
+            painter.text(
+                Pos2::new(pos.x / scale, pos.y / scale),
+                Align2::LEFT_TOP,
+                text,
+                FontId::new(size / scale, theme::semibold()),
+                col,
+            );
+        }
+    }
+}
+
+fn paint_size_badge(painter: &egui::Painter, sel: SelRect, sel_l: Rect, screen: Rect) {
+    let text = format!("{}x{}", sel.width_px(), sel.height_px());
+    let font = FontId::new(12.5, theme::semibold());
+    let galley = painter.layout_no_wrap(text, font, DARK.text_primary);
+    let pad = Vec2::new(8.0, 4.0);
+    let size = galley.size() + pad * 2.0;
+    let x = sel_l
+        .left()
+        .clamp(screen.left() + 4.0, (screen.right() - size.x - 4.0).max(screen.left() + 4.0));
+    let y = if sel_l.top() - 8.0 - size.y >= screen.top() + 4.0 {
+        sel_l.top() - 8.0 - size.y
+    } else {
+        sel_l.top() + 8.0
+    };
+    let rect = Rect::from_min_size(Pos2::new(x, y), size);
+    painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x22, 0xF2));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, DARK.border_emphasized),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, DARK.text_primary);
+}
+
+fn paint_hint(painter: &egui::Painter, screen: Rect, qa_scene: Option<&str>) {
+    let _ = qa_scene;
+    let text = "Drag to select an area  ·  Esc to cancel";
+    let font = FontId::new(13.0, egui::FontFamily::Proportional);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, DARK.text_primary);
+    let pad = Vec2::new(14.0, 9.0);
+    let size = galley.size() + pad * 2.0;
+    let rect = Rect::from_min_size(
+        Pos2::new(screen.center().x - size.x * 0.5, screen.top() + 28.0),
+        size,
+    );
+    painter.rect_filled(rect, CornerRadius::same(theme::radius::ELEMENT), Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x22, 0xEB));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(theme::radius::ELEMENT),
+        Stroke::new(1.0, DARK.border_emphasized),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, DARK.text_primary);
+}
+
+fn paint_magnifier(
+    ctx: &Context,
+    painter: &egui::Painter,
+    cap: &Capture,
+    cursor_l: Pos2,
+    screen: Rect,
+    scale: f32,
+) {
+    let cx = (cursor_l.x * scale).round() as i32;
+    let cy = (cursor_l.y * scale).round() as i32;
+    let n = (MAG_HALF * 2 + 1) as u32;
+    let mut buf = vec![0u8; (n * n * 4) as usize];
+    for j in 0..n {
+        for i in 0..n {
+            let sx = (cx - MAG_HALF + i as i32).clamp(0, cap.width() as i32 - 1) as u32;
+            let sy = (cy - MAG_HALF + j as i32).clamp(0, cap.height() as i32 - 1) as u32;
+            let p = cap.image.get_pixel(sx, sy);
+            let idx = ((j * n + i) * 4) as usize;
+            buf[idx..idx + 4].copy_from_slice(&p.0);
+        }
+    }
+    let mini = egui::ColorImage::from_rgba_unmultiplied([n as usize, n as usize], &buf);
+    let mtex = ctx.load_texture("yoink-magnifier", mini, TextureOptions::NEAREST);
+
+    let size = n as f32 * MAG_ZOOM;
+    let offset = Vec2::new(24.0, 28.0);
+    let mut pos = cursor_l + offset;
+    if pos.x + size > screen.max.x - 10.0 {
+        pos.x = (cursor_l.x - offset.x - size).max(screen.min.x + 10.0);
+    }
+    if pos.y + size > screen.max.y - 10.0 {
+        pos.y = (cursor_l.y - offset.y - size).max(screen.min.y + 10.0);
+    }
+    let rect = Rect::from_min_size(pos, Vec2::splat(size));
+    painter.rect_filled(rect.expand(4.0), CornerRadius::same(10), Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x22, 0xF5));
+    painter.image(mtex.id(), rect, UV_FULL, Color32::WHITE);
+    let c = rect.center();
+    painter.line_segment([Pos2::new(c.x, rect.min.y), Pos2::new(c.x, rect.max.y)], Stroke::new(1.5, ACCENT_BORDER));
+    painter.line_segment([Pos2::new(rect.min.x, c.y), Pos2::new(rect.max.x, c.y)], Stroke::new(1.5, ACCENT_BORDER));
+    painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect.expand(4.0),
+        CornerRadius::same(10),
+        Stroke::new(1.5, ACCENT_BORDER),
+        StrokeKind::Middle,
+    );
+}
+
+/// Local date-time stamps: ("2026-12-29 17-42-10", "20261229-174210").
+pub fn local_timestamps() -> (String, String) {
+    #[cfg(windows)]
+    {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+        (
+            format!(
+                "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            ),
+            format!(
+                "{:04}{:02}{:02}-{:02}{:02}{:02}",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            ),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (format!("{secs}"), format!("{secs}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe::App
+// ---------------------------------------------------------------------------
+
+impl eframe::App for YoinkApp {
+    /// Runs before every pass and also while the window is hidden (so hotkeys, tray
+    /// events, upload progress and timers keep working from the tray).
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_hooks(ctx);
+        self.pump_upload(ctx);
+
+        if let Some(toast) = &self.toast {
+            if Instant::now() >= toast.until {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(toast.until.saturating_duration_since(Instant::now()));
+            }
+        }
+        if let Some(at) = self.pending_close {
+            if Instant::now() >= at {
+                self.close_overlay(ctx);
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            }
+        }
+        if self.capture.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.capture.is_some() {
+            let screen = self.screen_rect();
+            let geo = self.compute_geo(screen);
+            self.handle_keys(&ctx, &geo);
+            self.handle_pointer(&ctx, &geo);
+            self.paint_canvas(&ctx, screen, &geo);
+            self.paint_chrome(&ctx, &geo, screen);
+            ctx.set_cursor_icon(self.cursor);
+        } else if self.notice.is_some() {
+            self.paint_notice(ui, &ctx);
+            ctx.set_cursor_icon(CursorIcon::Default);
+        } else {
+            self.cursor = CursorIcon::Default;
+        }
+
+        if self.qa.is_some() {
+            let frames = self.qa.as_ref().map(|q| q.frames).unwrap_or(0);
+            let autoupload = self.qa.as_ref().map(|q| q.autoupload).unwrap_or(false);
+            let triggered = self.qa.as_ref().map(|q| q.triggered_upload).unwrap_or(false);
+            if autoupload && !triggered && frames >= 6 {
+                if let Some(qa) = &mut self.qa {
+                    qa.triggered_upload = true;
+                }
+                self.start_upload(&ctx);
+            }
+            let busy = self.upload_busy() || self.upload_rx.is_some();
+            if autoupload && triggered && !busy {
+                let need_log = self.qa.as_ref().map(|q| q.done_at.is_none()).unwrap_or(false);
+                if need_log {
+                    if let Some(qa) = &mut self.qa {
+                        qa.done_at = Some(Instant::now());
+                    }
+                    match &self.upload {
+                        UploadUi::Done(s) => println!(
+                            "YOINK_QA_UPLOAD ok url={} bytes={} original={} w={} h={} mime={}",
+                            s.url, s.prepared.bytes, s.prepared.original_bytes, s.prepared.width, s.prepared.height, s.prepared.mime
+                        ),
+                        UploadUi::Failed(f) => println!("YOINK_QA_UPLOAD failed message={}", f.message),
+                        _ => println!("YOINK_QA_UPLOAD idle"),
+                    }
+                }
+            }
+            let settled = self
+                .qa
+                .as_ref()
+                .and_then(|q| q.done_at)
+                .map(|t| t.elapsed() >= Duration::from_millis(500))
+                .unwrap_or(true);
+            let ready = (!autoupload || (triggered && !busy)) && settled;
+            if let Some(qa) = &mut self.qa {
+                qa.tick(&ctx, ready);
+            }
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.07, 0.07, 0.07, 1.0]
+    }
+}
+
+impl YoinkApp {
+    fn paint_notice(&mut self, ui: &mut Ui, ctx: &Context) {
+        let mut close = false;
+        let msg = self.notice.clone().unwrap_or_default();
+        Frame::new()
+            .fill(theme::LIGHT.body)
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Yoink couldn't capture the screen")
+                        .font(FontId::new(theme::FS_LEAD, theme::semibold()))
+                        .color(theme::LIGHT.text_primary),
+                );
+                ui.add_space(6.0);
+                ui.add(Label::new(RichText::new(&msg).size(13.0).color(theme::LIGHT.text_secondary)).wrap());
+                ui.add_space(16.0);
+                if ui
+                    .add(
+                        Button::new(RichText::new("Close").size(13.0).color(Color32::WHITE))
+                            .fill(theme::LIGHT.accent)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                            .min_size(Vec2::new(88.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        if close {
+            self.notice = None;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
+}
