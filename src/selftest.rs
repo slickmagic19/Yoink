@@ -16,7 +16,7 @@ use crate::annotate::{self, Annotation};
 use crate::capture;
 use crate::imgbb::{self, UploadEvent, UploadJob};
 use crate::selection::SelRect;
-use crate::{app, cursor, keycombo, notify, qa, secrets, settings, startup};
+use crate::{app, cursor, keycombo, notify, qa, secrets, settings, startup, update};
 
 const MOCK_KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -458,6 +458,84 @@ pub fn run(out_dir: &Path) -> i32 {
             !sim_select.0, !sim_text.0
         ),
     );
+
+    // 11b. Version checker + updater primitives.
+    {
+        let newer = update::is_newer("9.9.9", update::CURRENT_VERSION);
+        let same_not_newer = !update::is_newer(update::CURRENT_VERSION, update::CURRENT_VERSION);
+        let parsed = update::parse_version("v2.3.4").is_some();
+        ok &= step(
+            &mut lines,
+            newer && same_not_newer && parsed,
+            format!(
+                "update policy: current v{} · 9.9.9 newer={newer} · same-version newer={} · parse v2.3.4={parsed}",
+                update::CURRENT_VERSION, !same_not_newer
+            ),
+        );
+    }
+    {
+        // Local mock release endpoint → parse + asset pick.
+        let listener = TcpListener::bind("127.0.0.1:0").ok();
+        let mut mock_ok = false;
+        let mut detail = String::from("no listener");
+        if let Some(listener) = listener {
+            if let Ok(addr) = listener.local_addr() {
+                let handle = std::thread::spawn(move || {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"tag_name":"v9.9.9","body":"notes","assets":[{"name":"yoink.exe","browser_download_url":"http://127.0.0.1/yoink.exe","size":12620288}]}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    }
+                });
+                std::env::set_var("YOINK_UPDATE_ENDPOINT", format!("http://{addr}/releases/latest"));
+                let result = update::check_latest();
+                std::env::remove_var("YOINK_UPDATE_ENDPOINT");
+                let _ = handle.join();
+                match result {
+                    Ok(r) => {
+                        mock_ok = r.version == "9.9.9"
+                            && r.asset_name.as_deref() == Some("yoink.exe")
+                            && r.download_url.as_deref() == Some("http://127.0.0.1/yoink.exe")
+                            && update::is_newer(&r.version, update::CURRENT_VERSION);
+                        detail = format!(
+                            "http://{addr}/releases/latest → v{} · asset={} · newer={}",
+                            r.version,
+                            r.asset_name.unwrap_or_default(),
+                            update::is_newer(&r.version, update::CURRENT_VERSION)
+                        );
+                    }
+                    Err(e) => detail = format!("mock check failed: {e}"),
+                }
+            }
+        }
+        ok &= step(&mut lines, mock_ok, format!("update(mock): {detail}"));
+    }
+    {
+        // Swap-in-place keeps a backup, replaces the exe, and cleans up.
+        let dir = std::env::temp_dir().join(format!("yoink-upd-selftest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let swapped = std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::write(dir.join("yoink.exe"), b"OLD").is_ok()
+            && std::fs::write(dir.join("new.exe"), b"NEW").is_ok()
+            && update::swap_in_place(&dir.join("new.exe"), &dir.join("yoink.exe")).is_ok()
+            && std::fs::read(dir.join("yoink.exe")).map(|b| b == b"NEW").unwrap_or(false);
+        update::cleanup_old(&dir.join("yoink.exe"));
+        let cleaned = std::fs::read_dir(&dir)
+            .map(|it| it.flatten().all(|e| !e.file_name().to_string_lossy().starts_with("yoink.exe.old-")))
+            .unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        ok &= step(
+            &mut lines,
+            swapped && cleaned,
+            format!("update swap: replaced exe={swapped} · backup cleaned={cleaned}"),
+        );
+    }
 
     // 12. Fixture sanity for QA scenes.
     let fixture = qa::fixture_desktop(640, 400);

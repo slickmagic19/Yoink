@@ -1,4 +1,4 @@
-# Yoink v1.0.0
+# Yoink v1.1.0
 
 A fast, Lightshot-style screenshot tool for Windows — pure Rust, egui, and the Astryx design
 system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload to
@@ -9,7 +9,7 @@ system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload t
 
 ![Annotation overlay](qa/renders/annotate.png)
 
-## Features (v1.0.0)
+## Features (v1.1.0)
 
 - **Instant overlay** — `PrtSc` (or `Ctrl+Shift+Y` when Windows' Snipping Tool owns PrtSc, or
   click the tray icon, or run `yoink --capture`) freezes the desktop, dims it, and lets you drag a
@@ -49,7 +49,9 @@ system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload t
 - **Clear progress UX** — "Optimizing image…" → "Uploading to imgbb…" with a real byte-level
   progress bar and percentage (cancellable at any point); failures show an error card with
   *Try again* / *Dismiss*.
-- **Settings** — tray menu → *Settings…* or the gear button in the action bar: a grouped dialog
+- **Settings** — tray menu → *Settings…* or the gear button in the action bar: grouped cards
+  (CAPTURE · UPLOAD · APPEARANCE · UPDATES) in a scrollable body with a max height so every option
+  fits on small screens: a grouped dialog
   with the capture hotkey (quick presets PrtSc, Ctrl+Shift+Y, F9, Ctrl+Shift+P **plus a
   “Change hotkey…” recorder**: press any modifier+key combo or a function key to bind it; bare
   typing keys, reserved Windows combos and combos already taken by another app are rejected with
@@ -64,6 +66,16 @@ system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload t
   never overlap — the buttons sit on their own row), and appearance (System / Light / Dark,
   following the Windows theme by default). Tab + Space/Enter work on the controls, Esc closes,
   every control shows a focus ring and a pointer cursor.
+- **Version checker & seamless updates** — Yoink checks GitHub Releases quietly ~3 s after launch
+  and every 6 hours (plus **Check for updates** in Settings → UPDATES and in the tray menu). When a
+  newer release exists the tray tooltip and menu show *“Update to vX…”*, and Settings shows the
+  current version, the update status and the release notes. **Install update** downloads the new
+  `yoink.exe` with a live progress bar (cancellable), verifies it, swaps it in place (the running
+  exe is renamed aside, the new one moved in, and on any failure the old one is restored), then
+  restarts into the new version automatically — no installer, no manual download.
+- **Save as PNG never blocks** — the native Save dialog opens on a worker thread while the
+  overlay hides behind it, so it always comes to the foreground; cancelling restores the overlay
+  with your selection and annotations intact.
 - **Single instance** — a second launch exits quietly instead of stacking tray icons.
 - **Astryx design tokens** — palette, 4px spacing grid, radii, elevation shadows, type ramp and
   motion constants from `meta/astryx` ported to egui (`src/theme.rs`).
@@ -152,6 +164,7 @@ Where things live on disk:
 | `src/cursor.rs` | Mouse-pointer capture (GetCursorInfo/GetIconInfo) and compositing into the frozen image |
 | `src/startup.rs` | Per-user Windows Run-key registration for “Launch Yoink when Windows starts” |
 | `src/qa.rs` | Scripted QA scenes (`YOINK_QA_SCENE=…`) and the desktop fixture |
+| `src/update.rs` | GitHub release check, exe download with progress, verification and in-place swap/relaunch |
 | `src/selftest.rs` | `--selftest` non-interactive end-to-end pipeline check |
 
 ## QA
@@ -159,6 +172,13 @@ Where things live on disk:
 The QA harness renders scripted states of the real overlay and screenshots the physical desktop,
 so every image in `qa/renders/` is an actual screenshot of the running app. See
 [`qa/README.md`](qa/README.md) for the exact commands and recorded results.
+
+## Updates
+
+Yoink checks GitHub Releases in the background (shortly after launch and every 6 hours). When a
+newer version is out, the tray menu shows "Update to vX…" and Settings → Updates offers an install
+button: the new `yoink.exe` downloads with progress, replaces the old binary in place and Yoink
+reopens in the new version without any manual steps.
 
 ## Release
 

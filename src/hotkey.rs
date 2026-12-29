@@ -18,6 +18,7 @@ use crate::keycombo::{self, ComboKey, KeyCombo};
 pub const MENU_CAPTURE: &str = "yoink.capture";
 pub const MENU_SETTINGS: &str = "yoink.settings";
 pub const MENU_FORGET_KEY: &str = "yoink.forget-key";
+pub const MENU_UPDATE: &str = "yoink.update";
 pub const MENU_QUIT: &str = "yoink.quit";
 
 fn key_code(key: ComboKey) -> Code {
@@ -193,12 +194,16 @@ pub fn swap_hotkeys<B: Clone>(
     Ok(failed_labels)
 }
 
+type TrayParts = (TrayIcon, Menu, Vec<MenuItem>, MenuItem);
+
 pub struct Hooks {
     manager: Option<GlobalHotKeyManager>,
     registered: Vec<HotKey>,
     tray: Option<TrayIcon>,
     _menu: Option<Menu>,
     _items: Vec<MenuItem>,
+    update_item: Option<MenuItem>,
+    update_version: Option<String>,
     pub capture_flag: Arc<AtomicBool>,
     pub hotkeys: Vec<String>,
     pub last_error: Option<String>,
@@ -234,6 +239,8 @@ impl Hooks {
             tray: None,
             _menu: None,
             _items: Vec::new(),
+            update_item: None,
+            update_version: None,
             capture_flag,
             hotkeys: Vec::new(),
             last_error,
@@ -241,10 +248,11 @@ impl Hooks {
         hooks.apply_hotkey(hotkey_spec);
 
         match Self::build_tray(&hooks.hotkeys) {
-            Ok((t, m, i)) => {
+            Ok((t, m, i, u)) => {
                 hooks.tray = Some(t);
                 hooks._menu = Some(m);
                 hooks._items = i;
+                hooks.update_item = Some(u);
             }
             Err(e) => eprintln!("yoink: tray icon unavailable: {e}"),
         }
@@ -298,30 +306,51 @@ impl Hooks {
         }
     }
 
+    /// Shows (or clears) the "update available" state in the tray: the menu item
+    /// becomes "Update to vX…" and the tooltip names the new version.
+    pub fn set_update_available(&mut self, version: Option<&str>) {
+        if self.update_version.as_deref() == version {
+            return;
+        }
+        self.update_version = version.map(str::to_owned);
+        if let Some(item) = &self.update_item {
+            let label = match version {
+                Some(v) => format!("Update to v{v}…"),
+                None => "Check for updates…".to_owned(),
+            };
+            item.set_text(label);
+        }
+        self.update_tray_tooltip();
+    }
+
     fn update_tray_tooltip(&self) {
         if let Some(t) = &self.tray {
-            let tip = if self.hotkeys.is_empty() {
-                "Yoink — click the tray icon to capture".to_owned()
+            let capture = if self.hotkeys.is_empty() {
+                "click the tray icon to capture".to_owned()
             } else {
-                format!("Yoink — {} to capture", self.hotkeys.join(" / "))
+                format!("{} to capture", self.hotkeys.join(" / "))
+            };
+            let tip = match &self.update_version {
+                Some(v) => format!("Yoink — update v{v} available · {capture}"),
+                None => format!("Yoink — {capture}"),
             };
             let _ = t.set_tooltip(Some(tip));
         }
     }
 
-    fn build_tray(
-        hotkeys: &[String],
-    ) -> Result<(TrayIcon, Menu, Vec<MenuItem>), Box<dyn std::error::Error>> {
+    fn build_tray(hotkeys: &[String]) -> Result<TrayParts, Box<dyn std::error::Error>> {
         let rgba = crate::icons::tray_icon(32);
         let icon = Icon::from_rgba(rgba, 32, 32)?;
         let menu = Menu::new();
         let capture_item = MenuItem::with_id(MENU_CAPTURE, "Capture region", true, None);
         let settings_item = MenuItem::with_id(MENU_SETTINGS, "Settings…", true, None);
+        let update_item = MenuItem::with_id(MENU_UPDATE, "Check for updates…", true, None);
         let forget_item = MenuItem::with_id(MENU_FORGET_KEY, "Forget saved imgbb key", true, None);
         let quit_item = MenuItem::with_id(MENU_QUIT, "Quit Yoink", true, None);
         menu.append_items(&[
             &capture_item,
             &settings_item,
+            &update_item,
             &PredefinedMenuItem::separator(),
             &forget_item,
             &PredefinedMenuItem::separator(),
@@ -338,7 +367,7 @@ impl Hooks {
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok((tray, menu, vec![capture_item, settings_item, forget_item, quit_item]))
+        Ok((tray, menu, vec![capture_item, settings_item, forget_item, quit_item], update_item))
     }
 
     /// Drains tray/menu events; returns menu actions for the app to apply.

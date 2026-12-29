@@ -18,7 +18,7 @@ use image::RgbaImage;
 use crate::annotate::{self, Annotation};
 use crate::capture::{self, Capture};
 use crate::cursor;
-use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT, MENU_SETTINGS};
+use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT, MENU_SETTINGS, MENU_UPDATE};
 use crate::icons::{self, Icon};
 use crate::imgbb::{self, Stage, UploadEvent, UploadFailure, UploadJob};
 use crate::keycombo::{self, ComboKey, KeyCombo};
@@ -29,6 +29,7 @@ use crate::selection::{self, Handle, SelRect};
 use crate::settings::{self, Settings};
 use crate::startup;
 use crate::theme::{self, DARK};
+use crate::update::{self, ReleaseInfo};
 
 const BTN: f32 = 40.0;
 const PAD: f32 = 6.0;
@@ -122,6 +123,24 @@ enum SaveResult {
     Failed(String),
 }
 
+/// UI state of the version checker / self-updater.
+#[derive(Clone)]
+enum UpdateUi {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(ReleaseInfo),
+    Downloading { fraction: f32, got: u64, total: Option<u64> },
+    Restarting,
+    Error(String),
+}
+
+enum InstallEvent {
+    Progress { got: u64, total: Option<u64> },
+    Installed,
+    Failed(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToastKind {
     Success,
@@ -178,6 +197,11 @@ enum Action {
     SetStartup(bool),
     BeginHotkeyRecord,
     CancelHotkeyRecord,
+    CheckUpdates,
+    InstallUpdate,
+    OpenUpdateDialog,
+    CloseUpdateDialog,
+    CancelUpdate,
 }
 
 pub struct YoinkApp {
@@ -205,6 +229,18 @@ pub struct YoinkApp {
     /// Save-as dialog running on a worker thread (never blocks the UI). The
     /// overlay is hidden while the native dialog is up so it can't cover it.
     save_rx: Option<Receiver<SaveResult>>,
+    /// Version checker + seamless self-updater state.
+    update: UpdateUi,
+    update_release: Option<ReleaseInfo>,
+    update_dialog: bool,
+    update_check_rx: Option<Receiver<(bool, Result<ReleaseInfo, String>)>>,
+    update_install_rx: Option<Receiver<InstallEvent>>,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_next_check: Instant,
+    update_exit_at: Option<Instant>,
+    /// QA hook: `YOINK_AUTO_UPDATE=1` checks at launch, installs a newer release
+    /// automatically, and a relaunched up-to-date build writes `YOINK_AUTO_MARKER`.
+    auto_update: bool,
     coach_until: Option<Instant>,
     show_key_dialog: bool,
     settings_open: bool,
@@ -233,7 +269,13 @@ impl YoinkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, auto_capture: bool, qa: Option<QaRuntime>) -> Self {
         let ctx = &cc.egui_ctx;
         theme::apply(ctx);
+        if let Ok(exe) = std::env::current_exe() {
+            update::cleanup_old(&exe);
+        }
         let settings = settings::load();
+        let auto_update = std::env::var("YOINK_AUTO_UPDATE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let qa_mode = qa.is_some();
         let (api_key, key_source) = if qa_mode {
             (std::env::var("YOINK_QA_API_KEY").ok(), None)
@@ -267,6 +309,16 @@ impl YoinkApp {
             upload_rx: None,
             upload_cancel: None,
             save_rx: None,
+            update: UpdateUi::Idle,
+            update_release: None,
+            update_dialog: false,
+            update_check_rx: None,
+            update_install_rx: None,
+            update_cancel: None,
+            update_next_check: Instant::now()
+                + Duration::from_millis(if auto_update { 600 } else { 3000 }),
+            update_exit_at: None,
+            auto_update,
             coach_until: None,
             show_key_dialog: false,
             settings_open: false,
@@ -609,6 +661,15 @@ impl YoinkApp {
 
     /// Applies one Esc press according to the overlay state machine.
     fn handle_escape(&mut self, ctx: &Context) {
+        if self.update_dialog {
+            if !matches!(self.update, UpdateUi::Restarting) {
+                if let Some(c) = self.update_cancel.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                self.update_dialog = false;
+            }
+            return;
+        }
         match esc_outcome(self.text.is_some(), self.show_key_dialog, self.settings_open) {
             EscOutcome::CancelText => {
                 self.text = None;
@@ -1033,6 +1094,195 @@ impl YoinkApp {
                 self.toast_error(ctx, "Could not save: the save dialog closed unexpectedly.".to_owned());
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Version checker + seamless updater
+    // -----------------------------------------------------------------------
+
+    /// Schedules a quiet check ~3s after launch and every 6 hours after that.
+    fn maybe_check_updates(&mut self, ctx: &Context) {
+        if self.qa.is_some() {
+            return;
+        }
+        if Instant::now() >= self.update_next_check {
+            self.update_next_check = Instant::now() + Duration::from_secs(6 * 3600);
+            self.start_update_check(ctx, false);
+        }
+    }
+
+    fn start_update_check(&mut self, _ctx: &Context, manual: bool) {
+        if self.update_check_rx.is_some() || self.update_install_rx.is_some() {
+            return;
+        }
+        if manual || matches!(self.update, UpdateUi::Idle) {
+            self.update = UpdateUi::Checking;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = update::check_latest();
+            let _ = tx.send((manual, result));
+        });
+        self.update_check_rx = Some(rx);
+    }
+
+    fn start_update_install(&mut self, _ctx: &Context) {
+        if self.update_install_rx.is_some() || self.update_check_rx.is_some() {
+            return;
+        }
+        let Some(release) = self.update_release.clone() else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        self.update = UpdateUi::Downloading { fraction: 0.0, got: 0, total: release.size };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let current_exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(InstallEvent::Failed(format!("Couldn't locate yoink.exe: {e}")));
+                    return;
+                }
+            };
+            let tx_progress = tx.clone();
+            let mut on_progress = move |got: u64, total: Option<u64>| {
+                let _ = tx_progress.send(InstallEvent::Progress { got, total });
+            };
+            match update::install(&release, &current_exe, &mut on_progress, Some(cancel)) {
+                Ok(()) => {
+                    let _ = tx.send(InstallEvent::Installed);
+                }
+                Err(e) => {
+                    let _ = tx.send(InstallEvent::Failed(e));
+                }
+            }
+        });
+        self.update_install_rx = Some(rx);
+    }
+
+    fn update_back_to_available(&mut self) {
+        self.update = match &self.update_release {
+            Some(r) => UpdateUi::Available(r.clone()),
+            None => UpdateUi::Idle,
+        };
+    }
+
+    fn pump_update(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok((manual, result)) => {
+                    self.update_check_rx = None;
+                    match result {
+                        Ok(release) => {
+                            if update::is_newer(&release.version, update::CURRENT_VERSION) {
+                                auto_log(&format!("found newer release v{}", release.version));
+                                self.update_release = Some(release.clone());
+                                if let Some(hooks) = &mut self.hooks {
+                                    hooks.set_update_available(Some(&release.version));
+                                }
+                                self.update = UpdateUi::Available(release);
+                                if self.auto_update && self.update_install_rx.is_none() {
+                                    self.start_update_install(ctx);
+                                }
+                            } else {
+                                auto_log(&format!("up to date (latest v{})", release.version));
+                                self.update_release = None;
+                                if let Some(hooks) = &mut self.hooks {
+                                    hooks.set_update_available(None);
+                                }
+                                if manual {
+                                    self.update = UpdateUi::UpToDate(release.version);
+                                } else {
+                                    self.update = UpdateUi::Idle;
+                                }
+                                if self.auto_update {
+                                    self.finish_auto(update::CURRENT_VERSION);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            auto_log(&format!("check failed: {e}"));
+                            if manual {
+                                self.update = UpdateUi::Error(e.clone());
+                            } else {
+                                self.update = UpdateUi::Idle;
+                            }
+                            if self.auto_update {
+                                self.finish_auto(&format!("error: {e}"));
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                    if self.update_dialog {
+                        self.update = UpdateUi::Error("The update check stopped unexpectedly.".to_owned());
+                    } else {
+                        self.update = UpdateUi::Idle;
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.update_install_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(InstallEvent::Progress { got, total }) => {
+                        let fraction = total
+                            .map(|t| (got as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+                            .unwrap_or(0.0);
+                        self.update = UpdateUi::Downloading { fraction, got, total };
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                    }
+                    Ok(InstallEvent::Installed) => {
+                        self.update_install_rx = None;
+                        self.update_cancel = None;
+                        self.update = UpdateUi::Restarting;
+                        auto_log("installed; exiting so the new version can start");
+                        self.update_exit_at = Some(Instant::now() + Duration::from_millis(900));
+                        ctx.request_repaint_after(Duration::from_millis(900));
+                        break;
+                    }
+                    Ok(InstallEvent::Failed(msg)) => {
+                        self.update_install_rx = None;
+                        self.update_cancel = None;
+                        auto_log(&format!("install failed: {msg}"));
+                        if msg.to_ascii_lowercase().contains("cancel") {
+                            self.update_back_to_available();
+                        } else {
+                            self.update = UpdateUi::Error(msg.clone());
+                        }
+                        if self.auto_update {
+                            self.finish_auto(&format!("error: {msg}"));
+                        }
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.update_install_rx = None;
+                        self.update_cancel = None;
+                        if matches!(self.update, UpdateUi::Downloading { .. } | UpdateUi::Restarting) {
+                            self.update = UpdateUi::Error("The update stopped unexpectedly.".to_owned());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// QA auto-update hook: record the outcome and exit cleanly.
+    fn finish_auto(&mut self, marker: &str) {
+        auto_log(&format!("marker: {marker}"));
+        if let Ok(path) = std::env::var("YOINK_AUTO_MARKER") {
+            let _ = std::fs::write(path, marker);
+        }
+        self.update_exit_at = Some(Instant::now() + Duration::from_millis(250));
     }
 
     fn open_key_dialog(&mut self) {
@@ -1501,6 +1751,10 @@ impl YoinkApp {
             self.paint_key_dialog(ctx, &mut actions);
         }
 
+        if self.update_dialog {
+            self.paint_update_dialog(ctx, &mut actions);
+        }
+
         // Toast chip (bottom center) for transient confirmations.
         if let Some(toast) = &self.toast {
             if Instant::now() < toast.until && self.pending_close.is_none() {
@@ -1672,6 +1926,7 @@ impl YoinkApp {
         let hotkey_error = self.hotkey_error.clone();
         let current_hotkey = self.settings.hotkey.clone();
         let current_theme = self.settings.theme.clone();
+        let upd = self.update.clone();
 
         Area::new(Id::unique("yoink-settings-dialog"))
             .order(Order::Foreground)
@@ -1912,6 +2167,66 @@ impl YoinkApp {
                                         },
                                     );
                                 });
+
+                                ui.add_space(2.0);
+
+                                // ---- UPDATES ------------------------------------------------
+                                section_label(ui, pal, "UPDATES");
+                                settings_card(ui, pal, card_w, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Yoink v{}", update::CURRENT_VERSION))
+                                            .font(FontId::new(14.0, theme::semibold()))
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new("Yoink checks GitHub for newer releases in the background.")
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(2.0);
+                                    let (status, tone) = match &upd {
+                                        UpdateUi::Idle => ("Not checked yet.".to_owned(), pal.text_secondary),
+                                        UpdateUi::Checking => ("Checking GitHub for updates…".to_owned(), pal.text_secondary),
+                                        UpdateUi::UpToDate(v) => {
+                                            (format!("You're on the latest version (v{v})."), pal.text_secondary)
+                                        }
+                                        UpdateUi::Available(r) => {
+                                            (format!("Update available — v{}", r.version), pal.text_accent)
+                                        }
+                                        UpdateUi::Downloading { fraction, .. } => (
+                                            format!("Downloading update… {:.0}%", fraction * 100.0),
+                                            pal.text_accent,
+                                        ),
+                                        UpdateUi::Restarting => {
+                                            ("Restarting into the new version…".to_owned(), pal.text_accent)
+                                        }
+                                        UpdateUi::Error(e) => {
+                                            (format!("Couldn't check for updates: {e}"), pal.error_text)
+                                        }
+                                    };
+                                    ui.add(Label::new(RichText::new(status).size(12.0).color(tone)).wrap());
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let busy = matches!(
+                                            upd,
+                                            UpdateUi::Checking | UpdateUi::Downloading { .. } | UpdateUi::Restarting
+                                        );
+                                        if let UpdateUi::Available(r) = &upd {
+                                            if pal_button(ui, pal, &format!("Install v{}", r.version), true, true).clicked() {
+                                                actions.push(Action::InstallUpdate);
+                                            }
+                                            if pal_button(ui, pal, "Release notes", false, true).clicked() {
+                                                actions.push(Action::OpenUpdateDialog);
+                                            }
+                                        }
+                                        if pal_button(ui, pal, "Check for updates", false, !busy).clicked() {
+                                            actions.push(Action::CheckUpdates);
+                                        }
+                                    });
+                                });
                             });
 
                         ui.add_space(8.0);
@@ -1950,6 +2265,196 @@ impl YoinkApp {
         if startup_on != self.startup_on {
             actions.push(Action::SetStartup(startup_on));
         }
+    }
+
+    fn paint_update_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let light = settings::resolve_theme(&self.settings.theme) == "light";
+        let pal = if light { theme::LIGHT } else { theme::DARK };
+        let upd = self.update.clone();
+        let current = update::CURRENT_VERSION;
+        Area::new(Id::unique("yoink-update-dialog"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.border_emphasized))
+                    .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
+                    .shadow(if light { theme::elevation::high_light() } else { theme::elevation::high_dark() })
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(460.0);
+
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let title = match &upd {
+                                    UpdateUi::UpToDate(_) => "You're up to date",
+                                    UpdateUi::Error(_) => "Update check failed",
+                                    UpdateUi::Restarting => "Restarting…",
+                                    UpdateUi::Checking => "Checking for updates…",
+                                    _ => "Update available",
+                                };
+                                ui.label(
+                                    RichText::new(title)
+                                        .font(FontId::new(theme::FS_H2, theme::semibold()))
+                                        .color(pal.text_primary),
+                                );
+                                let sub = match &upd {
+                                    UpdateUi::Available(r) => format!("Yoink v{current} → v{}", r.version),
+                                    UpdateUi::UpToDate(v) => format!("Yoink v{current} is the latest release ({v})."),
+                                    UpdateUi::Checking => "Checking GitHub for the latest release…".to_owned(),
+                                    UpdateUi::Downloading { .. } => "Downloading the new version — hang tight.".to_owned(),
+                                    UpdateUi::Restarting => "Yoink will reopen in the new version in a moment.".to_owned(),
+                                    UpdateUi::Error(_) => "GitHub couldn't be reached.".to_owned(),
+                                    UpdateUi::Idle => format!("Yoink v{current}"),
+                                };
+                                ui.label(RichText::new(sub).size(13.0).color(pal.text_secondary));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if !matches!(upd, UpdateUi::Restarting | UpdateUi::Downloading { .. })
+                                    && pal_icon_button(ui, pal, Icon::Close, "Close  Esc").clicked()
+                                {
+                                    actions.push(Action::CloseUpdateDialog);
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+
+                        match &upd {
+                            UpdateUi::Available(r) => {
+                                Frame::new()
+                                    .fill(pal.body)
+                                    .stroke(Stroke::new(1.0, pal.border_emphasized))
+                                    .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(432.0);
+                                        ScrollArea::vertical()
+                                            .id_salt("yoink-update-notes")
+                                            .max_height(180.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                let notes = if r.notes.trim().is_empty() {
+                                                    "No release notes were provided."
+                                                } else {
+                                                    r.notes.trim()
+                                                };
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(notes).size(12.0).color(pal.text_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    });
+                                ui.add_space(10.0);
+                                if let Some(size) = r.size {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Download: {:.1} MB · Windows x64 · replaces this copy in place",
+                                            size as f64 / 1_048_576.0
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                    );
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if pal_button(ui, pal, &format!("Install v{}", r.version), true, true).clicked() {
+                                        actions.push(Action::InstallUpdate);
+                                    }
+                                    if pal_button(ui, pal, "Later", false, true).clicked() {
+                                        actions.push(Action::CloseUpdateDialog);
+                                    }
+                                });
+                            }
+                            UpdateUi::Downloading { fraction, got, total } => {
+                                let (bar, _) = ui.allocate_exact_size(Vec2::new(432.0, 8.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    bar,
+                                    CornerRadius::same(theme::radius::FULL),
+                                    pal.border_emphasized.gamma_multiply(0.45),
+                                );
+                                let frac = fraction.clamp(0.0, 1.0);
+                                if frac > 0.0 {
+                                    let mut fill = bar;
+                                    fill.set_width((bar.width() * frac).max(8.0));
+                                    ui.painter().rect_filled(fill, CornerRadius::same(theme::radius::FULL), pal.accent);
+                                }
+                                ui.add_space(8.0);
+                                let bytes = match total {
+                                    Some(t) => format!(
+                                        "{:.0}% · {:.1} MB of {:.1} MB",
+                                        frac * 100.0,
+                                        *got as f64 / 1_048_576.0,
+                                        *t as f64 / 1_048_576.0
+                                    ),
+                                    None => format!("{:.1} MB downloaded", *got as f64 / 1_048_576.0),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(bytes).size(12.0).color(pal.text_secondary));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if pal_button(ui, pal, "Cancel", false, true).clicked() {
+                                            actions.push(Action::CancelUpdate);
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateUi::Restarting => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Installing the update and reopening Yoink…")
+                                            .size(13.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                });
+                            }
+                            UpdateUi::Error(e) => {
+                                ui.add(Label::new(RichText::new(e).size(13.0).color(pal.error_text)).wrap());
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if pal_button(ui, pal, "Check again", true, true).clicked() {
+                                        actions.push(Action::CheckUpdates);
+                                    }
+                                    if pal_button(ui, pal, "Close", false, true).clicked() {
+                                        actions.push(Action::CloseUpdateDialog);
+                                    }
+                                });
+                            }
+                            UpdateUi::Checking => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Checking GitHub…").size(13.0).color(pal.text_secondary));
+                                });
+                            }
+                            UpdateUi::UpToDate(v) => {
+                                ui.label(
+                                    RichText::new(format!("You're running the latest release (v{v})."))
+                                        .size(13.0)
+                                        .color(pal.text_secondary),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if pal_button(ui, pal, "Check again", false, true).clicked() {
+                                        actions.push(Action::CheckUpdates);
+                                    }
+                                    if pal_button(ui, pal, "Close", true, true).clicked() {
+                                        actions.push(Action::CloseUpdateDialog);
+                                    }
+                                });
+                            }
+                            UpdateUi::Idle => {
+                                ui.horizontal(|ui| {
+                                    if pal_button(ui, pal, "Check for updates", true, true).clicked() {
+                                        actions.push(Action::CheckUpdates);
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
     }
 
     fn paint_key_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -2103,6 +2608,28 @@ impl YoinkApp {
                 Action::Upload => self.start_upload(ctx),
                 Action::Save => self.save_dialog(ctx),
                 Action::Close => self.close_overlay(ctx),
+                Action::CheckUpdates => {
+                    self.update_dialog = true;
+                    self.start_update_check(ctx, true);
+                }
+                Action::InstallUpdate => {
+                    self.update_dialog = true;
+                    self.start_update_install(ctx);
+                }
+                Action::OpenUpdateDialog => self.update_dialog = true,
+                Action::CloseUpdateDialog => {
+                    if let Some(c) = self.update_cancel.take() {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    if !matches!(self.update, UpdateUi::Restarting) {
+                        self.update_dialog = false;
+                    }
+                }
+                Action::CancelUpdate => {
+                    if let Some(c) = &self.update_cancel {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                }
                 Action::RetryUpload => self.start_upload(ctx),
                 Action::DismissError => self.upload = UploadUi::Idle,
                 Action::CancelUpload => self.cancel_upload_state(),
@@ -2221,6 +2748,20 @@ impl YoinkApp {
                     self.key_source = None;
                     let _ = secrets::delete();
                 }
+                MENU_UPDATE => {
+                    if self.capture.is_none() {
+                        self.start_capture(ctx);
+                    }
+                    if self.capture.is_some() {
+                        self.refresh_startup_state();
+                        self.settings_open = false;
+                        self.palette_open = false;
+                        self.update_dialog = true;
+                        if matches!(self.update, UpdateUi::Idle | UpdateUi::Error(_)) {
+                            self.start_update_check(ctx, true);
+                        }
+                    }
+                }
                 MENU_QUIT => ctx.send_viewport_cmd(ViewportCommand::Close),
                 _ => {}
             }
@@ -2276,6 +2817,40 @@ impl YoinkApp {
                 self.qa_cursor = Some(Pos2::new(sel.x0 + 322.0 * scale, sel.y0 + 148.0 * scale));
             }
             "annotate" | "live" | "savedialog" => paint_scene(self),
+            "update-available" => {
+                paint_scene(self);
+                self.update_release = Some(qa_release());
+                self.update = UpdateUi::Available(qa_release());
+                self.settings_open = true;
+            }
+            "update-uptodate" => {
+                paint_scene(self);
+                self.update = UpdateUi::UpToDate(update::CURRENT_VERSION.to_owned());
+                self.settings_open = true;
+            }
+            "update-dialog" => {
+                paint_scene(self);
+                self.update_release = Some(qa_release());
+                self.update = UpdateUi::Available(qa_release());
+                self.update_dialog = true;
+            }
+            "update-downloading" => {
+                paint_scene(self);
+                self.update_release = Some(qa_release());
+                self.update = UpdateUi::Downloading { fraction: 0.42, got: 5_300_000, total: Some(12_620_288) };
+                self.update_dialog = true;
+            }
+            "update-restarting" => {
+                paint_scene(self);
+                self.update_release = Some(qa_release());
+                self.update = UpdateUi::Restarting;
+                self.update_dialog = true;
+            }
+            "update-error" => {
+                paint_scene(self);
+                self.update = UpdateUi::Error("Couldn't reach GitHub: connection timed out.".to_owned());
+                self.update_dialog = true;
+            }
             "palette" => {
                 paint_scene(self);
                 self.palette_open = true;
@@ -3215,6 +3790,15 @@ impl eframe::App for YoinkApp {
         self.poll_hooks(ctx);
         self.pump_upload(ctx);
         self.pump_save(ctx);
+        self.pump_update(ctx);
+        self.maybe_check_updates(ctx);
+        if let Some(at) = self.update_exit_at {
+            if Instant::now() >= at {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            }
+        }
 
         if let Some(toast) = &self.toast {
             if Instant::now() >= toast.until {
@@ -3406,6 +3990,28 @@ impl YoinkApp {
     }
 }
 
+/// Sample release info for QA renders of the update dialog.
+/// QA auto-update hook: append a line to `YOINK_AUTO_LOG` when set.
+fn auto_log(line: &str) {
+    if let Ok(path) = std::env::var("YOINK_AUTO_LOG") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "yoink v{} pid {}: {line}", update::CURRENT_VERSION, std::process::id());
+        }
+    }
+}
+
+fn qa_release() -> ReleaseInfo {
+    ReleaseInfo {
+        version: "1.1.0".to_owned(),
+        tag: "v1.1.0".to_owned(),
+        notes: "## What's new\n\n- Automatic version checker with an update badge in the tray\n- Seamless one-click update: downloads in the background, swaps the exe in place and reopens into the new version\n- Release notes shown before installing\n- Smaller fixes and polish".to_owned(),
+        asset_name: Some("yoink.exe".to_owned()),
+        download_url: Some("https://github.com/slickmagic19/Yoink/releases/download/v1.1.0/yoink.exe".to_owned()),
+        size: Some(12_620_288),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3497,3 +4103,5 @@ mod tests {
         assert!(api_key_card_text_width(420.0) > 340.0);
     }
 }
+
+

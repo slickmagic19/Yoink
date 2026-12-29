@@ -16,6 +16,7 @@ mod selftest;
 mod settings;
 mod startup;
 mod theme;
+mod update;
 
 use std::sync::Arc;
 
