@@ -46,7 +46,7 @@ impl QaRuntime {
         let autoupload = std::env::var("YOINK_QA_AUTOUPLOAD")
             .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let autofinish = scene == "postupload";
+        let autofinish = scene == "postupload" || scene == "esc-tray";
         Some(Self {
             scene,
             out_dir,

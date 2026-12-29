@@ -35,6 +35,16 @@ $env:YOINK_QA_SCENE="annotate"; $env:YOINK_QA_OUT="qa\renders"; .\target\release
 | `error` | `renders/error.png` | Network failure card with Try again / Dismiss |
 | `settings` | `renders/settings.png` | Settings dialog (dark): segmented hotkey + theme, switches (magnifier **off**, notification **on**), API key card |
 | `settings-light` | `renders/settings-light.png` | Settings dialog (light) with the toggles flipped: magnifier **on**, notification **off** |
+| `settings-dark-nokey`, `settings-light-nokey` | `renders/settings-*-nokey.png` | Settings dialog, no API key saved (dark / light) |
+| `settings-dark-saved`, `settings-light-saved` | `renders/settings-*-saved.png` | Settings dialog with a saved API key — fixed key card: wrapped helper text, buttons on their own row (dark / light) |
+| `settings-narrow-saved`, `settings-narrow-nokey` | `renders/settings-narrow-*.png` | Settings dialog at the narrow (~468 px) width, key saved / no key |
+| `settings-startup` | `renders/settings-startup.png` | Settings with **Include mouse cursor** and **Launch Yoink when Windows starts** switched on |
+| `settings-hotkey-record` | `renders/settings-hotkey-record.png` | “Change hotkey…” recorder active (waiting for the combo, Esc cancels) |
+| `settings-hotkey-error` | `renders/settings-hotkey-error.png` | Inline error after a custom hotkey failed to register (old binding kept) |
+| `cursor-off` | `renders/cursor-off.png` | Default capture: pointer not drawn into the frozen image |
+| `cursor-on` | `renders/cursor-on.png` | **Include mouse cursor** on: the arrow is composited into the capture at its on-screen position (preview = export) |
+| `textfocus` | `renders/textfocus.png` | Text tool just placed by a click: inline editor focused immediately, caret at the end |
+| `esc-tray` | `renders/esc-tray.png` | Selection → `Esc` → overlay exits to the tray (desktop only, no overlay) |
 | `postupload` | `renders/postupload.png` | After the upload finishes: link copied, overlay closed — just the desktop, no snipping UI |
 | `live` | `renders/live.png` | `YOINK_QA_SOURCE=live`: a real desktop capture with annotations on top |
 | `e2e` | `renders/e2e.png` | Desktop after a real mock upload finished (overlay closed) — see section 3 |
@@ -65,9 +75,11 @@ overlay closed, and `selftest/mock_e2e.log` records the received request: form-e
 
 Runs capture → programmatic 612×271 selection → annotations → PNG export → compression ladder
 (incl. a synthetic noisy 1400×900 image) → upload to an in-process mock imgbb → cancellation path →
-Credential Manager + DPAPI roundtrips → settings defaults/toggles → notification gating through a
-mock backend → one real WinRT toast → fixture check. Artifacts: `selftest/summary.txt`,
-`selftest/export.png`, `selftest/upload-result.json`.
+Credential Manager + DPAPI roundtrips → settings defaults/toggles → settings layout metrics →
+notification gating through a mock backend → one real WinRT toast → cursor compositing (pointer
+stamped into the capture and present in the exported crop) → startup Run-key write/read/remove
+with cleanup → hotkey parsing/normalization/validation → Esc state machine. Artifacts:
+`selftest/summary.txt`, `selftest/export.png`, `selftest/upload-result.json`.
 
 ## 5. Release-exe smoke test
 

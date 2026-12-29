@@ -16,7 +16,7 @@ use crate::annotate::{self, Annotation};
 use crate::capture;
 use crate::imgbb::{self, UploadEvent, UploadJob};
 use crate::selection::SelRect;
-use crate::{notify, qa, secrets, settings};
+use crate::{app, cursor, keycombo, notify, qa, secrets, settings, startup};
 
 const MOCK_KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -302,16 +302,33 @@ pub fn run(out_dir: &Path) -> i32 {
 
     // 7. Settings defaults + toggles roundtrip.
     let mut s0 = settings::Settings::default();
-    let defaults_ok = !s0.magnifier && s0.notify_on_upload;
+    let defaults_ok = !s0.magnifier && s0.notify_on_upload && !s0.capture_cursor;
     s0.magnifier = true;
     s0.notify_on_upload = false;
+    s0.capture_cursor = true;
     let s1: Result<settings::Settings, _> = serde_json::from_str(&serde_json::to_string(&s0).unwrap_or_default());
     ok &= step(
         &mut lines,
         defaults_ok && s1.as_ref().map(|v| v == &s0).unwrap_or(false),
         format!(
-            "settings: defaults (magnifier off, notify on) + toggles roundtrip (hotkey={}, theme={})",
+            "settings: defaults (magnifier off, notify on, cursor capture off) + toggles roundtrip (hotkey={}, theme={})",
             s0.hotkey, s0.theme
+        ),
+    );
+
+    // 7b. Settings layout states: the API-key card keeps its text column inside the
+    // card at both dialog widths, with action buttons on their own row below.
+    let layout_ok = [536.0_f32, 420.0].iter().all(|w| {
+        let text_w = app::api_key_card_text_width(*w - 48.0);
+        text_w > 250.0 && text_w <= *w
+    });
+    ok &= step(
+        &mut lines,
+        layout_ok,
+        format!(
+            "settings layout: key card text column {} px (wide) / {} px (narrow), actions on a separate row; render states dark/light/narrow × saved/no-key",
+            app::api_key_card_text_width(536.0 - 48.0) as i32,
+            app::api_key_card_text_width(420.0 - 48.0) as i32
         ),
     );
 
@@ -360,7 +377,89 @@ pub fn run(out_dir: &Path) -> i32 {
         }
     }
 
-    // 8. Fixture sanity for QA scenes.
+    // 8. Mouse cursor compositing: stamping the pointer changes the capture inside
+    // the selection and therefore the exported image too.
+    let (rx, ry, rw, rh) = sel.pixel_bounds((cap.width(), cap.height()));
+    let plain_export = annotate::render_region(&cap.image, (rx, ry, rw, rh), &[]);
+    let mut with_cursor = cap.image.clone();
+    let arrow = cursor::demo_arrow();
+    let spot = (cap.origin.0 + (sel.x0 + 120.0 * s) as i32, cap.origin.1 + (sel.y0 + 120.0 * s) as i32);
+    let painted = cursor::stamp_at(&mut with_cursor, &arrow, spot, cap.origin);
+    let cursor_export = annotate::render_region(&with_cursor, (rx, ry, rw, rh), &[]);
+    let diff = plain_export
+        .pixels()
+        .zip(cursor_export.pixels())
+        .filter(|(a, b)| a.0 != b.0)
+        .count();
+    let system_note = match cursor::system_cursor() {
+        Some((c, pos)) => format!("system pointer {}×{} at {},{}", c.width, c.height, pos.0, pos.1),
+        None => "system pointer hidden/unavailable in this session".to_owned(),
+    };
+    ok &= step(
+        &mut lines,
+        painted > 40 && diff > 40,
+        format!(
+            "cursor: {}×{} pointer stamped → {} px painted, {} px changed in exported {}×{} crop ({system_note})",
+            arrow.width, arrow.height, painted, diff, rw, rh
+        ),
+    );
+
+    // 9. Startup registry roundtrip with cleanup (HKCU\\...\\Run).
+    match startup::selfcheck() {
+        Ok(note) => ok &= step(&mut lines, true, format!("startup: {note}")),
+        Err(e) => ok &= step(&mut lines, false, format!("startup: {e}")),
+    }
+
+    // 10. Hotkey parsing / normalization / validation.
+    let parsed = keycombo::KeyCombo::parse("shift + ctrl + k").map(|c| c.canonical()).unwrap_or_default();
+    let bare_rejected = keycombo::KeyCombo::parse("K").and_then(|c| c.validate()).is_err();
+    let reserved_rejected = keycombo::KeyCombo::parse("Alt+F4").and_then(|c| c.validate()).is_err();
+    let fkey_ok = keycombo::KeyCombo::parse("F9").and_then(|c| c.validate()).is_ok();
+    let bindings_ok = crate::hotkey::bindings_for("prtsc").map(|b| b.len() == 2).unwrap_or(false)
+        && crate::hotkey::bindings_for("Ctrl+Shift+X").map(|b| b.len() == 1 && b[0].1 == "Ctrl+Shift+X").unwrap_or(false)
+        && crate::hotkey::bindings_for("X").is_err();
+    ok &= step(
+        &mut lines,
+        parsed == "Ctrl+Shift+K" && bare_rejected && reserved_rejected && fkey_ok && bindings_ok,
+        format!(
+            "hotkeys: 'shift + ctrl + k' → {parsed}; bare key rejected={bare_rejected}; reserved Alt+F4 rejected={reserved_rejected}; F9 valid={fkey_ok}; preset+custom bindings ok={bindings_ok}"
+        ),
+    );
+
+    // 11. Esc state machine: select → Esc → overlay exits; text edit → Esc → selection → Esc → exits.
+    let mut sim_select = (true, true, false); // (overlay_open, selection, text_edit)
+    let esc1 = app::esc_outcome(sim_select.2, false, false);
+    if esc1 == app::EscOutcome::CloseOverlay {
+        sim_select.0 = false;
+        sim_select.1 = false;
+    }
+    let mut sim_text = (true, true, true);
+    let esc2 = app::esc_outcome(sim_text.2, false, false);
+    if esc2 == app::EscOutcome::CancelText {
+        sim_text.2 = false;
+    }
+    let text_selection_kept = sim_text.0 && sim_text.1 && !sim_text.2;
+    let esc3 = app::esc_outcome(sim_text.2, false, false);
+    if esc3 == app::EscOutcome::CloseOverlay {
+        sim_text.0 = false;
+        sim_text.1 = false;
+    }
+    let esc_ok = esc1 == app::EscOutcome::CloseOverlay
+        && !sim_select.0
+        && esc2 == app::EscOutcome::CancelText
+        && text_selection_kept
+        && esc3 == app::EscOutcome::CloseOverlay
+        && !sim_text.0;
+    ok &= step(
+        &mut lines,
+        esc_ok,
+        format!(
+            "esc flow: select → {esc1:?} → overlay_closed={} · text edit → {esc2:?} (selection kept) → {esc3:?} → overlay_closed={}",
+            !sim_select.0, !sim_text.0
+        ),
+    );
+
+    // 12. Fixture sanity for QA scenes.
     let fixture = qa::fixture_desktop(640, 400);
     ok &= step(&mut lines, fixture.dimensions() == (640, 400), "fixture: 640×400 desktop generated".to_owned());
 

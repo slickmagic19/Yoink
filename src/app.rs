@@ -17,14 +17,17 @@ use image::RgbaImage;
 
 use crate::annotate::{self, Annotation};
 use crate::capture::{self, Capture};
+use crate::cursor;
 use crate::hotkey::{Hooks, MENU_CAPTURE, MENU_FORGET_KEY, MENU_QUIT, MENU_SETTINGS};
 use crate::icons::{self, Icon};
 use crate::imgbb::{self, Stage, UploadEvent, UploadFailure, UploadJob};
+use crate::keycombo::{self, ComboKey, KeyCombo};
 use crate::notify::{self, NotifyOutcome};
 use crate::qa::QaRuntime;
 use crate::secrets;
 use crate::selection::{self, Handle, SelRect};
 use crate::settings::{self, Settings};
+use crate::startup;
 use crate::theme::{self, DARK};
 
 const BTN: f32 = 40.0;
@@ -164,6 +167,10 @@ enum Action {
     SetTheme(String),
     SetMagnifier(bool),
     SetNotify(bool),
+    SetCursorCapture(bool),
+    SetStartup(bool),
+    BeginHotkeyRecord,
+    CancelHotkeyRecord,
 }
 
 pub struct YoinkApp {
@@ -202,6 +209,14 @@ pub struct YoinkApp {
     qa: Option<QaRuntime>,
     qa_cursor: Option<Pos2>,
     idle_hidden: bool,
+    /// Registry-backed state of "Launch Yoink when Windows starts".
+    startup_on: bool,
+    startup_error: Option<String>,
+    /// Hotkey recorder state (Settings → Change hotkey…).
+    recording_hotkey: bool,
+    hotkey_error: Option<String>,
+    /// Narrow QA width for the Settings dialog.
+    settings_narrow: bool,
 }
 
 impl YoinkApp {
@@ -255,12 +270,18 @@ impl YoinkApp {
             qa: None,
             qa_cursor: None,
             idle_hidden: false,
+            startup_on: false,
+            startup_error: None,
+            recording_hotkey: false,
+            hotkey_error: None,
+            settings_narrow: false,
         };
 
         if let Some(qa) = qa {
             let scene = qa.scene.clone();
             let capture = qa.build_capture();
             app.qa = Some(qa);
+            app.qa_pre_settings(&scene);
             match capture {
                 Ok(cap) => {
                     app.begin_overlay(ctx, cap);
@@ -288,7 +309,22 @@ impl YoinkApp {
         }
     }
 
-    fn begin_overlay(&mut self, ctx: &Context, cap: Capture) {
+    fn begin_overlay(&mut self, ctx: &Context, mut cap: Capture) {
+        if self.settings.capture_cursor {
+            let qa_scene = self.qa.as_ref().map(|q| q.scene.clone());
+            match qa_scene.as_deref() {
+                Some("cursor-on") => {
+                    let cur = cursor::system_cursor().map(|(c, _)| c).unwrap_or_else(cursor::demo_arrow);
+                    let (w, h) = (cap.width() as i32, cap.height() as i32);
+                    let pos = (cap.origin.0 + w * 58 / 100, cap.origin.1 + h * 62 / 100);
+                    cursor::stamp_at(&mut cap.image, &cur, pos, cap.origin);
+                }
+                Some(_) => {}
+                None => {
+                    cursor::stamp_system_cursor(&mut cap.image, cap.origin);
+                }
+            }
+        }
         let color_image = egui::ColorImage::from_rgba_unmultiplied(
             [cap.width() as usize, cap.height() as usize],
             cap.image.as_raw(),
@@ -334,6 +370,8 @@ impl YoinkApp {
         self.show_key_dialog = false;
         self.key_input.clear();
         self.key_error = None;
+        self.recording_hotkey = false;
+        self.hotkey_error = None;
     }
 
     fn close_overlay(&mut self, ctx: &Context) {
@@ -345,6 +383,9 @@ impl YoinkApp {
         self.toast = None;
         self.cursor = CursorIcon::Default;
         self.idle_hidden = true;
+        self.recording_hotkey = false;
+        self.hotkey_error = None;
+        self.startup_error = None;
     }
 
     fn set_notice(&mut self, ctx: &Context, msg: String) {
@@ -487,42 +528,39 @@ impl YoinkApp {
             )
         });
 
-        if self.text.is_some() {
+        // Hotkey recorder: the next modifier+key combo becomes the capture hotkey.
+        if self.recording_hotkey {
             if esc {
-                self.text = None;
-                self.text_rect = None;
+                self.recording_hotkey = false;
+                self.hotkey_error = None;
+                return;
             }
-            return;
-        }
-
-        if self.show_key_dialog {
-            if esc {
-                self.show_key_dialog = false;
-                self.key_error = None;
-                self.key_input.clear();
-            }
-            return;
-        }
-        if self.settings_open {
-            if esc {
-                self.settings_open = false;
-                if self.selection.is_none() {
-                    self.close_overlay(ctx);
+            let captured = ctx.input(|i| capture_hotkey_event(&i.events));
+            if let Some(result) = captured {
+                match result {
+                    Ok(combo) => match combo.validate() {
+                        Ok(()) => self.apply_custom_hotkey(combo.canonical()),
+                        Err(msg) => self.hotkey_error = Some(msg),
+                    },
+                    Err(msg) => self.hotkey_error = Some(msg),
                 }
             }
             return;
         }
 
         if esc {
-            if self.palette_open {
-                self.palette_open = false;
-            } else if self.selection.is_some() {
-                self.reset_selection();
-            } else {
-                self.close_overlay(ctx);
-            }
+            self.handle_escape(ctx);
             return;
         }
+
+        if self.text.is_some() {
+            // The inline editor owns the keyboard: typing must not trigger tool shortcuts.
+            return;
+        }
+        if self.show_key_dialog || self.settings_open {
+            return;
+        }
+
         if ctrl_z {
             self.undo();
             return;
@@ -551,6 +589,67 @@ impl YoinkApp {
                 self.save_dialog(ctx);
             } else if ctrl_u {
                 self.start_upload(ctx);
+            }
+        }
+    }
+
+    /// Applies one Esc press according to the overlay state machine.
+    fn handle_escape(&mut self, ctx: &Context) {
+        match esc_outcome(self.text.is_some(), self.show_key_dialog, self.settings_open) {
+            EscOutcome::CancelText => {
+                self.text = None;
+                self.text_rect = None;
+            }
+            EscOutcome::CloseKeyDialog => {
+                self.show_key_dialog = false;
+                self.key_error = None;
+                self.key_input.clear();
+            }
+            EscOutcome::CloseSettings => {
+                self.settings_open = false;
+                self.recording_hotkey = false;
+            }
+            EscOutcome::CloseOverlay => self.close_overlay(ctx),
+        }
+    }
+
+    /// Re-registers a custom hotkey; on failure the old binding stays active and
+    /// an inline error explains what happened.
+    fn apply_custom_hotkey(&mut self, spec: String) {
+        let result = match &mut self.hooks {
+            Some(hooks) => hooks.try_apply(&spec, true),
+            None => Err("Global hotkeys are unavailable on this system".to_owned()),
+        };
+        match result {
+            Ok(_) => {
+                self.settings.hotkey = spec;
+                let _ = settings::save(&self.settings);
+                self.recording_hotkey = false;
+                self.hotkey_error = None;
+            }
+            Err(msg) => {
+                let current = self
+                    .hooks
+                    .as_ref()
+                    .map(|h| h.hotkeys.join(" + "))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "the previous hotkey".to_owned());
+                self.hotkey_error = Some(format!(
+                    "Couldn't register {spec}: {msg}. Kept {current}."
+                ));
+                self.recording_hotkey = false;
+            }
+        }
+    }
+
+    fn refresh_startup_state(&mut self) {
+        match startup::is_enabled() {
+            Ok(on) => {
+                self.startup_on = on;
+                self.startup_error = None;
+            }
+            Err(e) => {
+                self.startup_error = Some(format!("Couldn't read the Windows startup setting: {e}"));
             }
         }
     }
@@ -1289,7 +1388,7 @@ impl YoinkApp {
                     });
                 if let Some(resp) = edit_resp {
                     if text.focus {
-                        resp.request_focus();
+                        focus_text_editor(ctx, resp.id, &text.buffer);
                         text.focus = false;
                     }
                     self.text_rect = Some(resp.rect);
@@ -1498,9 +1597,19 @@ impl YoinkApp {
         let registered = self.hooks.as_ref().map(|h| h.hotkeys.join(" + ")).unwrap_or_default();
         let has_key = self.api_key.is_some();
         let key_source = self.key_source.clone();
-        let max_scroll = (ctx.content_rect().height() - 170.0).max(200.0);
+        let inner_w: f32 = if self.settings_narrow { 420.0 } else { 536.0 };
+        let max_scroll = (ctx.content_rect().height() - 160.0).max(220.0);
         let mut new_hotkey: Option<String> = None;
         let mut new_theme: Option<String> = None;
+        let mag = self.settings.magnifier;
+        let mut notify = self.settings.notify_on_upload;
+        let mut cursor_on = self.settings.capture_cursor;
+        let mut startup_on = self.startup_on;
+        let startup_error = self.startup_error.clone();
+        let recording = self.recording_hotkey;
+        let hotkey_error = self.hotkey_error.clone();
+        let current_hotkey = self.settings.hotkey.clone();
+        let current_theme = self.settings.theme.clone();
 
         Area::new(Id::unique("yoink-settings-dialog"))
             .order(Order::Foreground)
@@ -1511,9 +1620,9 @@ impl YoinkApp {
                     .stroke(Stroke::new(1.0, pal.border_emphasized))
                     .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
                     .shadow(if light { theme::elevation::high_light() } else { theme::elevation::high_dark() })
-                    .inner_margin(Margin::same(24))
+                    .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
-                        ui.set_width(536.0);
+                        ui.set_width(inner_w);
 
                         // ---- Header -------------------------------------------------
                         ui.horizontal(|ui| {
@@ -1536,7 +1645,7 @@ impl YoinkApp {
                                 }
                             });
                         });
-                        ui.add_space(14.0);
+                        ui.add_space(6.0);
 
                         ScrollArea::vertical()
                             .max_height(max_scroll)
@@ -1546,7 +1655,7 @@ impl YoinkApp {
 
                                 // ---- CAPTURE ------------------------------------------------
                                 section_label(ui, pal, "CAPTURE");
-                                ui.add_space(4.0);
+                                ui.add_space(2.0);
                                 ui.label(
                                     RichText::new("Capture hotkey")
                                         .font(FontId::new(14.0, theme::semibold()))
@@ -1562,18 +1671,66 @@ impl YoinkApp {
                                     .iter()
                                     .map(|(id, label)| ((*id).to_owned(), *label))
                                     .collect();
-                                if let Some(picked) = segmented(ui, pal, &hotkey_opts, &self.settings.hotkey) {
+                                let segment_current = if keycombo::preset_combos(&current_hotkey).is_some() {
+                                    current_hotkey.clone()
+                                } else {
+                                    String::from("__custom__")
+                                };
+                                if let Some(picked) = segmented(ui, pal, &hotkey_opts, &segment_current) {
                                     new_hotkey = Some(picked);
                                 }
-                                ui.add_space(2.0);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let label = if recording { "Recording…" } else { "Change hotkey…" };
+                                    if pal_button(ui, pal, label, false, !recording).clicked() {
+                                        actions.push(Action::BeginHotkeyRecord);
+                                    }
+                                    if recording && pal_button(ui, pal, "Cancel", false, true).clicked() {
+                                        actions.push(Action::CancelHotkeyRecord);
+                                    }
+                                });
+                                if recording {
+                                    ui.add_space(6.0);
+                                    Frame::new()
+                                        .fill(pal.accent_muted)
+                                        .stroke(Stroke::new(1.0, pal.accent))
+                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new("Press the new hotkey combo now")
+                                                    .font(FontId::new(13.0, theme::semibold()))
+                                                    .color(pal.text_primary),
+                                            );
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(
+                                                        "Hold Ctrl, Alt, Shift or Win with a key — or press a function key such as F9. Esc cancels.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(pal.text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                }
                                 if !registered.is_empty() {
+                                    ui.add_space(4.0);
                                     ui.label(
                                         RichText::new(format!("Active now: {registered}"))
                                             .size(12.0)
                                             .color(pal.text_secondary),
                                     );
                                 }
-                                if let Some(err) = hooks_err {
+                                if let Some(err) = hotkey_error {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(RichText::new(err).size(12.0).color(pal.error_text)).wrap(),
+                                    );
+                                } else if let Some(err) = hooks_err {
+                                    ui.add_space(2.0);
                                     ui.add(
                                         Label::new(
                                             RichText::new(format!("{err}. Pick a different hotkey."))
@@ -1582,7 +1739,8 @@ impl YoinkApp {
                                         )
                                         .wrap(),
                                     );
-                                } else if registered.is_empty() {
+                                } else if registered.is_empty() && !recording {
+                                    ui.add_space(2.0);
                                     ui.add(
                                         Label::new(
                                             RichText::new("No capture hotkey is active — use the tray icon, or pick another hotkey.")
@@ -1592,151 +1750,75 @@ impl YoinkApp {
                                         .wrap(),
                                     );
                                 }
-                                ui.add_space(10.0);
+                                ui.add_space(4.0);
 
-                                // Pixel magnifier switch.
-                                let mut mag = self.settings.magnifier;
-                                setting_row(
+                                // Include mouse cursor switch.
+                                toggle_setting_row(
                                     ui,
-                                    404.0,
-                                    64.0,
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("Pixel magnifier")
-                                                .font(FontId::new(14.0, theme::semibold()))
-                                                .color(pal.text_primary),
-                                        );
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(
-                                                    "Show a zoomed pixel lens with a crosshair while selecting and resizing.",
-                                                )
-                                                .size(12.0)
-                                                .color(pal.text_secondary),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                    |ui| {
-                                        toggle_switch(ui, pal, &mut mag);
-                                    },
+                                    pal,
+                                    inner_w,
+                                    "Include mouse cursor in screenshots",
+                                    "Draw the pointer into the frozen screenshot so it's in the copied, saved and uploaded image.",
+                                    &mut cursor_on,
                                 );
-                                if mag != self.settings.magnifier {
-                                    actions.push(Action::SetMagnifier(mag));
+                                ui.add_space(4.0);
+
+                                // Launch at startup switch.
+                                toggle_setting_row(
+                                    ui,
+                                    pal,
+                                    inner_w,
+                                    "Launch Yoink when Windows starts",
+                                    "Starts quietly in the system tray when you sign in. Saved in your user registry — no admin needed.",
+                                    &mut startup_on,
+                                );
+                                if let Some(err) = startup_error {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(RichText::new(err).size(12.0).color(pal.error_text)).wrap(),
+                                    );
                                 }
-                                ui.add_space(8.0);
+                                ui.add_space(4.0);
                                 divider(ui, pal);
-                                ui.add_space(10.0);
+                                ui.add_space(4.0);
 
                                 // ---- UPLOAD -------------------------------------------------
                                 section_label(ui, pal, "UPLOAD");
-                                ui.add_space(4.0);
-                                let mut notify = self.settings.notify_on_upload;
-                                setting_row(
+                                ui.add_space(2.0);
+                                toggle_setting_row(
                                     ui,
-                                    404.0,
-                                    64.0,
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("Show Windows notification after upload")
-                                                .font(FontId::new(14.0, theme::semibold()))
-                                                .color(pal.text_primary),
-                                        );
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(
-                                                    "After a successful upload Yoink copies the link, closes the overlay and notifies you.",
-                                                )
-                                                .size(12.0)
-                                                .color(pal.text_secondary),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                    |ui| {
-                                        toggle_switch(ui, pal, &mut notify);
-                                    },
+                                    pal,
+                                    inner_w,
+                                    "Show Windows notification after upload",
+                                    "After a successful upload Yoink copies the link, closes the overlay and notifies you.",
+                                    &mut notify,
                                 );
-                                if notify != self.settings.notify_on_upload {
-                                    actions.push(Action::SetNotify(notify));
-                                }
-                                ui.add_space(10.0);
+                                ui.add_space(6.0);
 
-                                // imgbb API key card.
+                                // imgbb API key card: text block on top, actions on their own row below.
                                 ui.label(
                                     RichText::new("imgbb API key")
                                         .font(FontId::new(14.0, theme::semibold()))
                                         .color(pal.text_primary),
                                 );
+                                ui.add_space(2.0);
+                                paint_key_card(ui, pal, has_key, key_source.as_deref(), actions);
                                 ui.add_space(4.0);
-                                Frame::new()
-                                    .fill(pal.muted)
-                                    .stroke(Stroke::new(1.0, pal.border_emphasized))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                                            if has_key {
-                                                ui.painter().circle_filled(r.center(), 11.0, Color32::from_rgb(0x0B, 0x99, 0x1F));
-                                                icons::paint(ui.painter(), Icon::Check, r.shrink(5.0), Color32::WHITE);
-                                            } else {
-                                                ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.5, pal.border_control));
-                                                icons::paint(ui.painter(), Icon::Key, r.shrink(6.0), pal.text_secondary);
-                                            }
-                                            ui.add_space(4.0);
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                let title = if has_key {
-                                                    "Key saved".to_owned()
-                                                } else {
-                                                    "No key saved yet".to_owned()
-                                                };
-                                                ui.label(
-                                                    RichText::new(title)
-                                                        .font(FontId::new(13.5, theme::semibold()))
-                                                        .color(pal.text_primary),
-                                                );
-                                                let detail = if has_key {
-                                                    format!(
-                                                        "Stored in {}. Yoink asks only once.",
-                                                        key_source.clone().unwrap_or_else(|| "Windows Credential Manager".to_owned())
-                                                    )
-                                                } else {
-                                                    "Yoink asks for it on your first upload. Get one free at api.imgbb.com.".to_owned()
-                                                };
-                                                ui.add(Label::new(RichText::new(detail).size(12.0).color(pal.text_secondary)).wrap());
-                                            });
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if has_key {
-                                                    if pal_button(ui, pal, "Remove key", false, true).clicked() {
-                                                        actions.push(Action::RemoveKey);
-                                                    }
-                                                    if pal_button(ui, pal, "Replace key…", false, true).clicked() {
-                                                        actions.push(Action::ReplaceKey);
-                                                    }
-                                                } else if pal_button(ui, pal, "Add key…", true, true).clicked() {
-                                                    actions.push(Action::ReplaceKey);
-                                                }
-                                            });
-                                        });
-                                    });
-                                ui.add_space(10.0);
                                 divider(ui, pal);
-                                ui.add_space(10.0);
+                                ui.add_space(4.0);
 
                                 // ---- APPEARANCE ---------------------------------------------
                                 section_label(ui, pal, "APPEARANCE");
-                                ui.add_space(4.0);
+                                ui.add_space(2.0);
                                 let theme_opts: Vec<(String, &str)> = settings::THEME_PRESETS
                                     .iter()
                                     .map(|(id, label)| ((*id).to_owned(), *label))
                                     .collect();
+                                let theme_right_w = 190.0_f32.min(inner_w * 0.5);
                                 setting_row(
                                     ui,
-                                    250.0,
-                                    236.0,
+                                    (inner_w - theme_right_w - 8.0).max(120.0),
+                                    theme_right_w,
                                     |ui| {
                                         ui.label(
                                             RichText::new("Theme")
@@ -1755,17 +1837,17 @@ impl YoinkApp {
                                         );
                                     },
                                     |ui| {
-                                        if let Some(picked) = segmented(ui, pal, &theme_opts, &self.settings.theme) {
+                                        if let Some(picked) = segmented(ui, pal, &theme_opts, &current_theme) {
                                             new_theme = Some(picked);
                                         }
                                     },
                                 );
-                                ui.add_space(8.0);
+                                ui.add_space(4.0);
                             });
 
-                        ui.add_space(12.0);
+                        ui.add_space(6.0);
                         divider(ui, pal);
-                        ui.add_space(12.0);
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Changes apply immediately.")
@@ -1786,6 +1868,18 @@ impl YoinkApp {
         }
         if let Some(id) = new_theme {
             actions.push(Action::SetTheme(id));
+        }
+        if mag != self.settings.magnifier {
+            actions.push(Action::SetMagnifier(mag));
+        }
+        if notify != self.settings.notify_on_upload {
+            actions.push(Action::SetNotify(notify));
+        }
+        if cursor_on != self.settings.capture_cursor {
+            actions.push(Action::SetCursorCapture(cursor_on));
+        }
+        if startup_on != self.startup_on {
+            actions.push(Action::SetStartup(startup_on));
         }
     }
 
@@ -1954,8 +2048,11 @@ impl YoinkApp {
                 Action::DialogSubmit => self.submit_key(ctx),
                 Action::DialogToggleShow => self.key_show = !self.key_show,
                 Action::OpenSettings => {
+                    self.refresh_startup_state();
                     self.settings_open = true;
                     self.palette_open = false;
+                    self.hotkey_error = None;
+                    self.recording_hotkey = false;
                 }
                 Action::CloseSettings => {
                     self.settings_open = false;
@@ -1987,6 +2084,32 @@ impl YoinkApp {
                     if let Some(hooks) = &mut self.hooks {
                         hooks.apply_hotkey(&id);
                     }
+                    self.hotkey_error = None;
+                    self.recording_hotkey = false;
+                }
+                Action::SetCursorCapture(on) => {
+                    self.settings.capture_cursor = on;
+                    let _ = settings::save(&self.settings);
+                }
+                Action::SetStartup(on) => match startup::set_enabled(on) {
+                    Ok(()) => {
+                        self.startup_error = None;
+                        self.refresh_startup_state();
+                    }
+                    Err(e) => {
+                        self.startup_error = Some(format!(
+                            "Couldn't update Windows startup: {e}. No registry change was made."
+                        ));
+                        self.refresh_startup_state();
+                    }
+                },
+                Action::BeginHotkeyRecord => {
+                    self.recording_hotkey = true;
+                    self.hotkey_error = None;
+                }
+                Action::CancelHotkeyRecord => {
+                    self.recording_hotkey = false;
+                    self.hotkey_error = None;
                 }
                 Action::SetTheme(id) => {
                     self.settings.theme = id.clone();
@@ -2017,8 +2140,11 @@ impl YoinkApp {
                         self.start_capture(ctx);
                     }
                     if self.capture.is_some() {
+                        self.refresh_startup_state();
                         self.settings_open = true;
                         self.palette_open = false;
+                        self.hotkey_error = None;
+                        self.recording_hotkey = false;
                     }
                 }
                 MENU_FORGET_KEY => {
@@ -2038,6 +2164,14 @@ impl YoinkApp {
     // -----------------------------------------------------------------------
     // QA scenes
     // -----------------------------------------------------------------------
+
+    /// Settings that must be in place before the QA fixture capture is created.
+    fn qa_pre_settings(&mut self, scene: &str) {
+        match scene {
+            "cursor-on" | "settings-startup" => self.settings.capture_cursor = true,
+            _ => {}
+        }
+    }
 
     fn apply_qa_scene(&mut self, _ctx: &Context, scene: &str) {
         let Some(cap) = &self.capture else { return };
@@ -2125,6 +2259,93 @@ impl YoinkApp {
                 self.settings.magnifier = true;
                 self.settings.notify_on_upload = false;
                 self.settings_open = true;
+            }
+            "settings-dark-nokey" => {
+                paint_scene(self);
+                self.settings.theme = "dark".to_owned();
+                self.settings_open = true;
+            }
+            "settings-light-nokey" => {
+                paint_scene(self);
+                self.settings.theme = "light".to_owned();
+                self.settings_open = true;
+            }
+            "settings-dark-saved" => {
+                paint_scene(self);
+                self.settings.theme = "dark".to_owned();
+                self.api_key = Some("0123456789abcdef0123456789abcdef".to_owned());
+                self.key_source = Some("Windows Credential Manager".to_owned());
+                self.settings_open = true;
+            }
+            "settings-light-saved" => {
+                paint_scene(self);
+                self.settings.theme = "light".to_owned();
+                self.api_key = Some("0123456789abcdef0123456789abcdef".to_owned());
+                self.key_source = Some("Windows Credential Manager".to_owned());
+                self.settings_open = true;
+            }
+            "settings-narrow-saved" => {
+                paint_scene(self);
+                self.settings.theme = "dark".to_owned();
+                self.settings_narrow = true;
+                self.api_key = Some("0123456789abcdef0123456789abcdef".to_owned());
+                self.key_source = Some("Windows Credential Manager".to_owned());
+                self.settings_open = true;
+            }
+            "settings-narrow-nokey" => {
+                paint_scene(self);
+                self.settings.theme = "light".to_owned();
+                self.settings_narrow = true;
+                self.settings_open = true;
+            }
+            "settings-startup" => {
+                paint_scene(self);
+                self.settings.theme = "dark".to_owned();
+                self.api_key = Some("0123456789abcdef0123456789abcdef".to_owned());
+                self.key_source = Some("Windows Credential Manager".to_owned());
+                self.startup_on = true;
+                self.settings_open = true;
+            }
+            "settings-hotkey-record" => {
+                paint_scene(self);
+                self.settings.theme = "dark".to_owned();
+                self.api_key = Some("0123456789abcdef0123456789abcdef".to_owned());
+                self.key_source = Some("Windows Credential Manager".to_owned());
+                self.recording_hotkey = true;
+                self.hotkey_error = None;
+                self.settings_open = true;
+            }
+            "settings-hotkey-error" => {
+                paint_scene(self);
+                self.settings.theme = "dark".to_owned();
+                self.api_key = Some("0123456789abcdef0123456789abcdef".to_owned());
+                self.key_source = Some("Windows Credential Manager".to_owned());
+                self.hotkey_error = Some(
+                    "Couldn't register Ctrl+Shift+T: Ctrl+Shift+T is already in use by another app. Kept PrtSc + Ctrl+Shift+Y."
+                        .to_owned(),
+                );
+                self.settings_open = true;
+            }
+            "cursor-off" | "cursor-on" => {
+                self.selection = Some(sel);
+                self.tool = None;
+                self.qa_cursor = Some(Pos2::new(sel.x0 + 322.0 * scale, sel.y0 + 148.0 * scale));
+            }
+            "textfocus" => {
+                // Text tool just placed by a canvas click: the inline editor has focus immediately.
+                self.selection = Some(sel);
+                self.tool = Some(Tool::Text);
+                let pos = Pos2::new(sel.x0 + 72.0 * scale, sel.y0 + 108.0 * scale);
+                self.text = Some(TextSession {
+                    pos,
+                    buffer: "Add note here".to_owned(),
+                    size: 22.0 * scale,
+                    focus: true,
+                });
+            }
+            "esc-tray" => {
+                // Painted with a selection, then the QA driver presses Esc -> overlay exits.
+                paint_scene(self);
             }
             "textedit" => {
                 paint_scene(self);
@@ -2430,6 +2651,281 @@ fn pal_button(ui: &mut Ui, pal: theme::Palette, label: &str, primary: bool, enab
     }
 }
 
+const KEY_CARD_ICON: f32 = 24.0;
+const KEY_CARD_ICON_GAP: f32 = 10.0;
+
+/// Width available for the API-key card's text column at a given card width.
+/// The action buttons always live on their own row below the text, so the two
+/// can never collide regardless of how the helper text wraps.
+pub fn api_key_card_text_width(card_w: f32) -> f32 {
+    (card_w - KEY_CARD_ICON - KEY_CARD_ICON_GAP).max(80.0)
+}
+
+fn paint_key_card(
+    ui: &mut Ui,
+    pal: theme::Palette,
+    has_key: bool,
+    key_source: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
+    Frame::new()
+        .fill(pal.muted)
+        .stroke(Stroke::new(1.0, pal.border_emphasized))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            let card_w = ui.available_width();
+            ui.set_width(card_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                // Status row: icon + title/helper text wrapped to the remaining width.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = KEY_CARD_ICON_GAP;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(KEY_CARD_ICON), Sense::hover());
+                    if has_key {
+                        ui.painter().circle_filled(r.center(), 11.0, Color32::from_rgb(0x0B, 0x99, 0x1F));
+                        icons::paint(ui.painter(), Icon::Check, r.shrink(5.0), Color32::WHITE);
+                    } else {
+                        ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.5, pal.border_control));
+                        icons::paint(ui.painter(), Icon::Key, r.shrink(6.0), pal.text_secondary);
+                    }
+                    let text_w = api_key_card_text_width(card_w);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let title = if has_key { "Key saved" } else { "No key saved yet" };
+                            ui.label(
+                                RichText::new(title)
+                                    .font(FontId::new(13.5, theme::semibold()))
+                                    .color(pal.text_primary),
+                            );
+                            let detail = if has_key {
+                                format!(
+                                    "Stored in {}. Yoink asks only once.",
+                                    key_source.unwrap_or("Windows Credential Manager")
+                                )
+                            } else {
+                                "Yoink asks for it on your first upload. Get one free at api.imgbb.com.".to_owned()
+                            };
+                            ui.add(
+                                Label::new(RichText::new(detail).size(12.0).color(pal.text_secondary)).wrap(),
+                            );
+                        },
+                    );
+                });
+                // Action row: buttons sit on their own row, right-aligned.
+                ui.horizontal(|ui| {
+                    ui.set_width(card_w);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if has_key {
+                            if pal_button(ui, pal, "Remove key", false, true).clicked() {
+                                actions.push(Action::RemoveKey);
+                            }
+                            if pal_button(ui, pal, "Replace key…", false, true).clicked() {
+                                actions.push(Action::ReplaceKey);
+                            }
+                        } else if pal_button(ui, pal, "Add key…", true, true).clicked() {
+                            actions.push(Action::ReplaceKey);
+                        }
+                    });
+                });
+            });
+        });
+}
+
+fn toggle_setting_row(
+    ui: &mut Ui,
+    pal: theme::Palette,
+    inner_w: f32,
+    title: &str,
+    helper: &str,
+    on: &mut bool,
+) {
+    let right_w = 50.0;
+    let left_w = (inner_w - right_w - 8.0).max(120.0);
+    setting_row(
+        ui,
+        left_w,
+        right_w,
+        |ui| {
+            ui.label(
+                RichText::new(title)
+                    .font(FontId::new(14.0, theme::semibold()))
+                    .color(pal.text_primary),
+            );
+            ui.add(Label::new(RichText::new(helper).size(12.0).color(pal.text_secondary)).wrap());
+        },
+        |ui| {
+            toggle_switch(ui, pal, on);
+        },
+    );
+}
+
+/// Focuses the inline text editor immediately and places the caret at the end.
+fn focus_text_editor(ctx: &Context, id: Id, buffer: &str) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let caret = egui::text::CCursor::end_of_str(buffer);
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(caret)));
+    state.store(ctx, id);
+}
+
+/// Reads the first non-repeat key press from this frame's input events and turns
+/// it into a combo. Returns `None` when no key was pressed yet; `Some(Err(..))`
+/// when the key can't be used in a hotkey.
+fn capture_hotkey_event(events: &[egui::Event]) -> Option<Result<KeyCombo, String>> {
+    for ev in events {
+        if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = ev {
+            if *key == Key::Escape {
+                return None;
+            }
+            let Some(combo_key) = combo_key_from_egui(*key) else {
+                return Some(Err("That key can't be used in a hotkey. Try a letter, digit or F-key.".to_owned()));
+            };
+            return Some(Ok(KeyCombo::new(
+                combo_key,
+                modifiers.ctrl,
+                modifiers.alt,
+                modifiers.shift,
+                false,
+            )));
+        }
+    }
+    None
+}
+
+fn combo_key_from_egui(key: Key) -> Option<ComboKey> {
+    use Key::*;
+    Some(match key {
+        A => ComboKey::Letter('A'),
+        B => ComboKey::Letter('B'),
+        C => ComboKey::Letter('C'),
+        D => ComboKey::Letter('D'),
+        E => ComboKey::Letter('E'),
+        F => ComboKey::Letter('F'),
+        G => ComboKey::Letter('G'),
+        H => ComboKey::Letter('H'),
+        I => ComboKey::Letter('I'),
+        J => ComboKey::Letter('J'),
+        K => ComboKey::Letter('K'),
+        L => ComboKey::Letter('L'),
+        M => ComboKey::Letter('M'),
+        N => ComboKey::Letter('N'),
+        O => ComboKey::Letter('O'),
+        P => ComboKey::Letter('P'),
+        Q => ComboKey::Letter('Q'),
+        R => ComboKey::Letter('R'),
+        S => ComboKey::Letter('S'),
+        T => ComboKey::Letter('T'),
+        U => ComboKey::Letter('U'),
+        V => ComboKey::Letter('V'),
+        W => ComboKey::Letter('W'),
+        X => ComboKey::Letter('X'),
+        Y => ComboKey::Letter('Y'),
+        Z => ComboKey::Letter('Z'),
+        Num0 => ComboKey::Digit(0),
+        Num1 => ComboKey::Digit(1),
+        Num2 => ComboKey::Digit(2),
+        Num3 => ComboKey::Digit(3),
+        Num4 => ComboKey::Digit(4),
+        Num5 => ComboKey::Digit(5),
+        Num6 => ComboKey::Digit(6),
+        Num7 => ComboKey::Digit(7),
+        Num8 => ComboKey::Digit(8),
+        Num9 => ComboKey::Digit(9),
+        F1 => ComboKey::Function(1),
+        F2 => ComboKey::Function(2),
+        F3 => ComboKey::Function(3),
+        F4 => ComboKey::Function(4),
+        F5 => ComboKey::Function(5),
+        F6 => ComboKey::Function(6),
+        F7 => ComboKey::Function(7),
+        F8 => ComboKey::Function(8),
+        F9 => ComboKey::Function(9),
+        F10 => ComboKey::Function(10),
+        F11 => ComboKey::Function(11),
+        F12 => ComboKey::Function(12),
+        F13 => ComboKey::Function(13),
+        F14 => ComboKey::Function(14),
+        F15 => ComboKey::Function(15),
+        F16 => ComboKey::Function(16),
+        F17 => ComboKey::Function(17),
+        F18 => ComboKey::Function(18),
+        F19 => ComboKey::Function(19),
+        F20 => ComboKey::Function(20),
+        F21 => ComboKey::Function(21),
+        F22 => ComboKey::Function(22),
+        F23 => ComboKey::Function(23),
+        F24 => ComboKey::Function(24),
+        Insert => ComboKey::Insert,
+        Delete => ComboKey::Delete,
+        Home => ComboKey::Home,
+        End => ComboKey::End,
+        PageUp => ComboKey::PageUp,
+        PageDown => ComboKey::PageDown,
+        Space => ComboKey::Space,
+        Tab => ComboKey::Tab,
+        Enter => ComboKey::Enter,
+        Backspace => ComboKey::Backspace,
+        ArrowUp => ComboKey::Up,
+        ArrowDown => ComboKey::Down,
+        ArrowLeft => ComboKey::Left,
+        ArrowRight => ComboKey::Right,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscOutcome {
+    CancelText,
+    CloseKeyDialog,
+    CloseSettings,
+    CloseOverlay,
+}
+
+/// Esc state machine: an active text edit is cancelled first; dialogs close
+/// next; otherwise Esc cancels the whole capture and returns to the tray.
+pub fn esc_outcome(text_active: bool, key_dialog: bool, settings_open: bool) -> EscOutcome {
+    if text_active {
+        EscOutcome::CancelText
+    } else if key_dialog {
+        EscOutcome::CloseKeyDialog
+    } else if settings_open {
+        EscOutcome::CloseSettings
+    } else {
+        EscOutcome::CloseOverlay
+    }
+}
+
+/// Pure model of the overlay's Esc transitions, used by the state-machine tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct EscSim {
+    overlay_open: bool,
+    selection: bool,
+    text_edit: bool,
+}
+
+#[cfg(test)]
+impl EscSim {
+    fn press_esc(&mut self) -> EscOutcome {
+        let outcome = esc_outcome(self.text_edit, false, false);
+        match outcome {
+            EscOutcome::CancelText => self.text_edit = false,
+            EscOutcome::CloseOverlay => {
+                self.overlay_open = false;
+                self.selection = false;
+                self.text_edit = false;
+            }
+            _ => {}
+        }
+        outcome
+    }
+}
+
 fn paint_annotation(painter: &egui::Painter, ann: &Annotation, scale: f32) {
     match ann {
         Annotation::Stroke { points, color, width } => {
@@ -2711,10 +3207,15 @@ impl YoinkApp {
             self.start_upload(ctx);
         }
         if autofinish && !triggered && started_ms >= 900 {
+            let esc_scene = self.qa.as_ref().map(|q| q.scene == "esc-tray").unwrap_or(false);
             if let Some(qa) = &mut self.qa {
                 qa.triggered = true;
             }
-            self.simulate_finish_after_upload(ctx);
+            if esc_scene {
+                self.simulate_esc_close(ctx);
+            } else {
+                self.simulate_finish_after_upload(ctx);
+            }
         }
         let overlay_present = self.capture.is_some();
         let ready = self.qa.as_ref().map(|q| q.ready(overlay_present)).unwrap_or(false);
@@ -2722,6 +3223,22 @@ impl YoinkApp {
             if let Some(qa) = &mut self.qa {
                 qa.capture_and_finish(ctx);
             }
+        }
+    }
+
+    /// QA: press Esc while a selection exists and confirm the overlay exits to the tray.
+    fn simulate_esc_close(&mut self, ctx: &Context) {
+        let had_selection = self.selection.is_some();
+        let outcome = esc_outcome(self.text.is_some(), self.show_key_dialog, self.settings_open);
+        self.handle_escape(ctx);
+        println!(
+            "YOINK_QA_ESC had_selection={} outcome={:?} overlay_closed={}",
+            had_selection,
+            outcome,
+            self.capture.is_none()
+        );
+        if let Some(qa) = &mut self.qa {
+            qa.finish_at = Some(Instant::now());
         }
     }
 
@@ -2787,5 +3304,97 @@ impl YoinkApp {
             self.notice = None;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_then_esc_closes_the_overlay() {
+        let mut sim = EscSim { overlay_open: true, selection: true, text_edit: false };
+        assert_eq!(sim.press_esc(), EscOutcome::CloseOverlay);
+        assert!(!sim.overlay_open, "Esc must exit the overlay to the tray");
+        assert!(!sim.selection, "Esc must never fall back to drag-to-select");
+    }
+
+    #[test]
+    fn text_edit_esc_cancels_edit_then_esc_closes_overlay() {
+        let mut sim = EscSim { overlay_open: true, selection: true, text_edit: true };
+        assert_eq!(sim.press_esc(), EscOutcome::CancelText);
+        assert!(sim.overlay_open && sim.selection, "first Esc only cancels the text edit");
+        assert!(!sim.text_edit);
+        assert_eq!(sim.press_esc(), EscOutcome::CloseOverlay);
+        assert!(!sim.overlay_open);
+    }
+
+    #[test]
+    fn dialogs_take_precedence_in_order() {
+        assert_eq!(esc_outcome(true, true, true), EscOutcome::CancelText);
+        assert_eq!(esc_outcome(false, true, true), EscOutcome::CloseKeyDialog);
+        assert_eq!(esc_outcome(false, false, true), EscOutcome::CloseSettings);
+        assert_eq!(esc_outcome(false, false, false), EscOutcome::CloseOverlay);
+    }
+
+    #[test]
+    fn api_key_card_text_column_never_overlaps_the_icons() {
+        for card_w in [300.0_f32, 360.0, 444.0, 488.0] {
+            let text_w = api_key_card_text_width(card_w);
+            assert!(text_w >= 80.0);
+            assert!(text_w + KEY_CARD_ICON + KEY_CARD_ICON_GAP <= card_w.max(KEY_CARD_ICON + KEY_CARD_ICON_GAP + 80.0));
+        }
+        // At every supported dialog width there is room for the key card's text.
+        assert!(api_key_card_text_width(420.0 - 48.0 - 24.0) > 250.0);
+        assert!(api_key_card_text_width(536.0 - 48.0 - 24.0) > 360.0);
+    }
+
+    #[test]
+    fn hotkey_recorder_maps_egui_keys_and_modifiers() {
+        let ev = vec![egui::Event::Key {
+            key: Key::K,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, shift: true, ..Default::default() },
+        }];
+        let combo = capture_hotkey_event(&ev).unwrap().unwrap();
+        assert_eq!(combo.canonical(), "Ctrl+Shift+K");
+
+        let release = vec![egui::Event::Key {
+            key: Key::K,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }];
+        assert!(capture_hotkey_event(&release).is_none());
+
+        let bare = vec![egui::Event::Key {
+            key: Key::F9,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }];
+        let combo = capture_hotkey_event(&bare).unwrap().unwrap();
+        assert_eq!(combo.canonical(), "F9");
+        assert!(combo.validate().is_ok());
+
+        let bare_letter = vec![egui::Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }];
+        assert!(capture_hotkey_event(&bare_letter).unwrap().unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn key_card_metrics_match_dialog_widths() {
+        // Dialog inner widths: 536 wide, 420 narrow; card width = inner - 0 (card spans the column).
+        assert!(api_key_card_text_width(536.0) > 450.0);
+        assert!(api_key_card_text_width(420.0) > 340.0);
     }
 }

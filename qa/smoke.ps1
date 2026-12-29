@@ -7,8 +7,9 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File qa\smoke.ps1
 #
 # The script always stops the processes it starts. (Synthetic keybd_event input is
-# filtered by this remote-desktop session, so the hotkey check posts WM_HOTKEY to
-# the hotkey window directly — the same message Windows sends for a real key.)
+# filtered by this remote-desktop session and AppActivate cannot steal the
+# foreground, so the checks post WM_HOTKEY / WM_KEYDOWN(Esc) to the window directly
+# — the same messages Windows sends for real key presses.)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,9 +24,21 @@ public class YoinkWin {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint mapType);
     public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@
+
+function SendEsc($p) {
+    $p.Refresh()
+    $h = [IntPtr]$p.MainWindowHandle
+    $scan = [YoinkWin]::MapVirtualKey(0x1B, 0)
+    $down = [IntPtr](1 -bor ($scan -shl 16))
+    $up = [IntPtr](1 -bor ($scan -shl 16) -bor (1 -shl 30) -bor ([int64]1 -shl 31))
+    [void][YoinkWin]::PostMessage($h, 0x0100, [IntPtr]0x1B, $down)
+    Start-Sleep -Milliseconds 120
+    [void][YoinkWin]::PostMessage($h, 0x0101, [IntPtr]0x1B, $up)
+}
 
 function Describe($p, $label) {
     $p.Refresh()
@@ -60,10 +73,7 @@ Start-Sleep -Milliseconds 500
 $cap = Start-Process -FilePath $exe -ArgumentList "--capture" -PassThru
 Start-Sleep -Seconds 3
 Describe $cap "overlay"
-$ws = New-Object -ComObject WScript.Shell
-[void]$ws.AppActivate($cap.Id)
-Start-Sleep -Milliseconds 400
-$ws.SendKeys("{ESC}")
+SendEsc $cap
 Start-Sleep -Seconds 1
 Describe $cap "after Esc"
 Stop-Process -Id $cap.Id -Force
@@ -79,9 +89,7 @@ if ($hkHwnd -ne [IntPtr]::Zero) {
     [void][YoinkWin]::PostMessage($hkHwnd, 0x0312, [IntPtr]1, [IntPtr]::Zero)  # WM_HOTKEY, hotkey id 1
     Start-Sleep -Seconds 2
     Describe $tray2 "after WM_HOTKEY"
-    [void]$ws.AppActivate($tray2.Id)
-    Start-Sleep -Milliseconds 400
-    $ws.SendKeys("{ESC}")
+    SendEsc $tray2
     Start-Sleep -Seconds 1
     Describe $tray2 "after Esc"
 }

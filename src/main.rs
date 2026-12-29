@@ -3,15 +3,18 @@
 mod annotate;
 mod app;
 mod capture;
+mod cursor;
 mod hotkey;
 mod icons;
 mod imgbb;
+mod keycombo;
 mod notify;
 mod qa;
 mod secrets;
 mod selection;
 mod selftest;
 mod settings;
+mod startup;
 mod theme;
 
 use std::sync::Arc;

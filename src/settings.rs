@@ -17,6 +17,9 @@ pub struct Settings {
     /// Show a native Windows notification once the upload link is on the clipboard.
     #[serde(default = "default_notify_on_upload")]
     pub notify_on_upload: bool,
+    /// Draw the mouse pointer into the frozen screenshot (copies/saves/uploads include it).
+    #[serde(default = "default_capture_cursor")]
+    pub capture_cursor: bool,
 }
 
 fn default_hotkey() -> String {
@@ -35,6 +38,10 @@ fn default_notify_on_upload() -> bool {
     true
 }
 
+fn default_capture_cursor() -> bool {
+    false
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -42,6 +49,7 @@ impl Default for Settings {
             theme: default_theme(),
             magnifier: default_magnifier(),
             notify_on_upload: default_notify_on_upload(),
+            capture_cursor: default_capture_cursor(),
         }
     }
 }
@@ -136,6 +144,7 @@ mod tests {
         assert_eq!(s.theme, "system");
         assert!(!s.magnifier, "pixel magnifier is off by default");
         assert!(s.notify_on_upload, "upload notification is on by default");
+        assert!(!s.capture_cursor, "cursor capture is off by default");
     }
 
     #[test]
@@ -146,16 +155,18 @@ mod tests {
         assert_eq!(s.theme, "light");
         assert!(!s.magnifier);
         assert!(s.notify_on_upload);
+        assert!(!s.capture_cursor);
     }
 
     #[test]
     fn toggles_roundtrip_through_json() {
-        let s = Settings { magnifier: true, notify_on_upload: false, ..Settings::default() };
+        let s = Settings { magnifier: true, notify_on_upload: false, capture_cursor: true, ..Settings::default() };
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
         assert!(back.magnifier);
         assert!(!back.notify_on_upload);
+        assert!(back.capture_cursor);
     }
 
     #[test]

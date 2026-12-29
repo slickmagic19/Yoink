@@ -1,14 +1,14 @@
 == A. launch to tray ==
-tray: pid=20056 exited=False hwnd=2165084 visible=True rect=0,0 6x6 overlay=False
+tray: pid=12912 exited=False hwnd=4653458 visible=True rect=0,0 6x6 overlay=False
 == B. second instance is refused ==
 second instance exit code: 0
 yoink processes after second launch: 1
 == C. --capture opens the overlay; Esc dismisses it ==
-overlay: pid=5340 exited=False hwnd=6621364 visible=True rect=0,0 1280x800 overlay=True
-after Esc: pid=5340 exited=False hwnd=4130058 visible=True rect=0,0 6x6 overlay=False
+overlay: pid=10216 exited=False hwnd=12321600 visible=True rect=0,0 1280x800 overlay=True
+after Esc: pid=10216 exited=False hwnd=4718994 visible=True rect=0,0 6x6 overlay=False
 == D. global hotkey (WM_HOTKEY) opens the overlay; Esc returns to tray ==
-tray: pid=19068 exited=False hwnd=4195594 visible=True rect=0,0 6x6 overlay=False
-hotkey message window: 5114068
-after WM_HOTKEY: pid=19068 exited=False hwnd=4655044 visible=True rect=0,0 1280x800 overlay=True
-after Esc: pid=19068 exited=False hwnd=4195594 visible=True rect=0,0 6x6 overlay=False
+tray: pid=19508 exited=False hwnd=4784530 visible=True rect=0,0 6x6 overlay=False
+hotkey message window: 10617676
+after WM_HOTKEY: pid=19508 exited=False hwnd=12387136 visible=True rect=0,0 1280x800 overlay=True
+after Esc: pid=19508 exited=False hwnd=4784530 visible=True rect=0,0 6x6 overlay=False
 remaining yoink processes: 0

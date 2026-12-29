@@ -1,12 +1,15 @@
-# Yoink
+# Yoink v1.0.0
 
 A fast, Lightshot-style screenshot tool for Windows — pure Rust, egui, and the Astryx design
 system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload to
 [imgbb](https://imgbb.com) and get the link on your clipboard.
 
+**Requirements:** Windows 10 / 11 x64. No installer or admin rights needed — unzip and run
+`yoink.exe`; it lives in the system tray.
+
 ![Annotation overlay](qa/renders/annotate.png)
 
-## Features (v1)
+## Features (v1.0.0)
 
 - **Instant overlay** — `PrtSc` (or `Ctrl+Shift+Y` when Windows' Snipping Tool owns PrtSc, or
   click the tray icon, or run `yoink --capture`) freezes the desktop, dims it, and lets you drag a
@@ -18,11 +21,16 @@ system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload t
 - **Annotation toolbar** (right side) — pencil, line, arrow, rectangle, text, color swatch
   (red, orange, yellow, green, blue, purple, black, white), undo and redo. Clicking the active
   tool again returns to Move mode. Shortcuts: `1`–`5` pick tools, `Ctrl+Z` / `Ctrl+Y`.
-- **Text tool** — click inside the selection, type inline, `Enter` commits, `Esc` cancels.
+- **Text tool** — click inside the selection and start typing right away (the inline editor
+  takes keyboard focus immediately, caret at the end). `Enter` commits, `Esc` cancels only the
+  text edit, clicking elsewhere commits. Typing never triggers tool shortcuts.
 - **Action bar** (bottom) — copy to clipboard (`Ctrl+C` or `Enter`), upload to imgbb (`Ctrl+U`),
   save as PNG (`Ctrl+S`), settings, close (`Esc`). Every control is a hover-target with a
   pointing-hand cursor and a tooltip that names its shortcut; handles use resize cursors, the
   selection body uses grab/grabbing, the canvas uses a crosshair.
+- **`Esc` always exits** — once no text edit is active (and no dialog is open), pressing `Esc`
+  cancels the whole capture and returns the overlay to the tray; it never falls back to the
+  "drag to select" state. While a text edit is active, the first `Esc` cancels only the edit.
 - **A coach hint after your first selection** — tells you where the tools and actions are, then
   fades out on its own.
 - **imgbb upload with a first-run key flow** — asks for your API key the first time, validates it
@@ -42,11 +50,20 @@ system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload t
   progress bar and percentage (cancellable at any point); failures show an error card with
   *Try again* / *Dismiss*.
 - **Settings** — tray menu → *Settings…* or the gear button in the action bar: a grouped dialog
-  with the capture hotkey (segmented control: PrtSc, Ctrl+Shift+Y, F9, Ctrl+Shift+P), **Pixel
-  magnifier** switch (default off), **Show Windows notification after upload** switch (default on),
-  an imgbb API-key status card with *Add/Replace key…* and *Remove key*, and appearance
-  (System / Light / Dark, following the Windows theme by default). Tab + Space/Enter work on the
-  controls, Esc closes, every control shows a focus ring and a pointer cursor.
+  with the capture hotkey (quick presets PrtSc, Ctrl+Shift+Y, F9, Ctrl+Shift+P **plus a
+  “Change hotkey…” recorder**: press any modifier+key combo or a function key to bind it; bare
+  typing keys, reserved Windows combos and combos already taken by another app are rejected with
+  an inline message and the old binding stays active), **Pixel magnifier** switch (default off),
+  **Include mouse cursor in screenshots** switch (default off — the pointer is drawn into the
+  frozen image at its on-screen position so copies, saves and uploads all include it),
+  **Launch Yoink when Windows starts** switch (default off — writes/removes
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Yoink` = the quoted exe path, no admin
+  rights; the real registry state is read every time the dialog opens, and a failed registry call
+  shows an inline error), **Show Windows notification after upload** switch (default on), an
+  imgbb API-key status card with *Add/Replace key…* and *Remove key* (helper text and actions
+  never overlap — the buttons sit on their own row), and appearance (System / Light / Dark,
+  following the Windows theme by default). Tab + Space/Enter work on the controls, Esc closes,
+  every control shows a focus ring and a pointer cursor.
 - **Single instance** — a second launch exits quietly instead of stacking tray icons.
 - **Astryx design tokens** — palette, 4px spacing grid, radii, elevation shadows, type ramp and
   motion constants from `meta/astryx` ported to egui (`src/theme.rs`).
@@ -62,9 +79,9 @@ Yoink starts in the system tray (it has no main window until you capture):
 
 | Action | How |
 | --- | --- |
-| Capture | `PrtSc`, `Ctrl+Shift+Y`, left-click the tray icon, or tray menu → *Capture region* |
+| Capture | `PrtSc`, `Ctrl+Shift+Y`, your custom hotkey, left-click the tray icon, or tray menu → *Capture region* |
 | Settings | tray menu → *Settings…*, or the gear button in the action bar |
-| Cancel selection / close overlay | `Esc` |
+| Cancel capture / close overlay | `Esc` (cancels the whole capture and returns to the tray) |
 | Move the selection | drag inside it while no draw tool is active (Move mode) |
 | Resize | drag any of the 8 handles |
 | Draw | pick a tool from the right rail, then drag inside the selection |
@@ -74,6 +91,9 @@ Yoink starts in the system tray (it has no main window until you capture):
 | Upload to imgbb | `Ctrl+U` or the blue upload button — on success the link is copied, the overlay closes and a Windows notification appears |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) |
 | Forget the stored API key | tray menu → *Forget saved imgbb key*, or Settings |
+| Change hotkey | Settings → *Change hotkey…* → press the new combo (Esc cancels recording) |
+| Include cursor in the image | Settings → *Include mouse cursor in screenshots* (default off) |
+| Start with Windows | Settings → *Launch Yoink when Windows starts* (default off; per-user registry) |
 | Quit | tray menu → *Quit Yoink* |
 
 You can also capture immediately with `yoink --capture`.
@@ -108,6 +128,7 @@ Where things live on disk:
 | --- | --- |
 | imgbb API key | Windows Credential Manager, target `Yoink/imgbb-api-key`; fallback `%APPDATA%\Yoink\credentials.bin` (DPAPI) |
 | Settings | `%APPDATA%\Yoink\settings.json` |
+| Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → value `Yoink` (only when the switch is on) |
 | Saves | wherever you pick in the Save dialog |
 | QA renders | `qa/renders/`, selftest artifacts in `qa/selftest/` |
 
@@ -126,7 +147,10 @@ Where things live on disk:
 | `src/secrets.rs` | Credential Manager + DPAPI fallback |
 | `src/settings.rs` | Hotkey, appearance and UX toggles; Windows theme detection |
 | `src/notify.rs` | Post-upload Windows toast (pure gating logic + WinRT call) |
-| `src/hotkey.rs` | Global hotkeys (presets) and tray icon/menu |
+| `src/hotkey.rs` | Global hotkeys (presets + custom combos, rollback on failure) and tray icon/menu |
+| `src/keycombo.rs` | Hotkey combo parsing, normalization and validation |
+| `src/cursor.rs` | Mouse-pointer capture (GetCursorInfo/GetIconInfo) and compositing into the frozen image |
+| `src/startup.rs` | Per-user Windows Run-key registration for “Launch Yoink when Windows starts” |
 | `src/qa.rs` | Scripted QA scenes (`YOINK_QA_SCENE=…`) and the desktop fixture |
 | `src/selftest.rs` | `--selftest` non-interactive end-to-end pipeline check |
 
@@ -136,7 +160,13 @@ The QA harness renders scripted states of the real overlay and screenshots the p
 so every image in `qa/renders/` is an actual screenshot of the running app. See
 [`qa/README.md`](qa/README.md) for the exact commands and recorded results.
 
-## Known limits (v1)
+## Release
+
+`v1.0.0` — Windows x64 build packaged as `Yoink-v1.0.0-windows-x64.zip` (`yoink.exe` + this
+README) on the GitHub Releases page. No installer or code signing yet; unzip anywhere and run
+`yoink.exe`.
+
+## Known limits
 
 - Windows only (hotkeys, Credential Manager, DPAPI, tray).
 - The overlay assumes one DPI scale across monitors (the primary monitor's scale); mixed-DPI
