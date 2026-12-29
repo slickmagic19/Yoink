@@ -4,7 +4,7 @@ A fast, Lightshot-style screenshot tool for Windows — pure Rust, egui, and the
 system. Press **PrtSc**, drag a region, mark it up, then copy, save, or upload to
 [imgbb](https://imgbb.com) and get the link on your clipboard.
 
-**Requirements:** Windows 10 / 11 x64. No installer or admin rights needed — unzip and run
+**Requirements:** Windows 10 / 11 x64. No installer or admin rights needed — download and run
 `yoink.exe`; it lives in the system tray.
 
 ![Annotation overlay](qa/renders/annotate.png)
@@ -162,9 +162,8 @@ so every image in `qa/renders/` is an actual screenshot of the running app. See
 
 ## Release
 
-`v1.0.0` — Windows x64 build packaged as `Yoink-v1.0.0-windows-x64.zip` (`yoink.exe` + this
-README) on the GitHub Releases page. No installer or code signing yet; unzip anywhere and run
-`yoink.exe`.
+`v1.0.0` — the Windows x64 build ships directly as `yoink.exe` on the GitHub Releases page. No
+installer or code signing yet; download and run `yoink.exe`.
 
 ## Known limits
 

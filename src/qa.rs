@@ -23,6 +23,8 @@ pub struct QaRuntime {
     pub autoupload: bool,
     /// Simulate the post-upload finish (scene `postupload`).
     pub autofinish: bool,
+    /// Open the native Save-as dialog after the overlay settles (scene `savedialog`).
+    pub autosave: bool,
     pub triggered: bool,
     /// When the overlay was closed by a finished upload (QA then captures the desktop).
     pub finish_at: Option<Instant>,
@@ -47,12 +49,14 @@ impl QaRuntime {
             .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let autofinish = scene == "postupload" || scene == "esc-tray";
+        let autosave = scene == "savedialog";
         Some(Self {
             scene,
             out_dir,
             live,
             autoupload,
             autofinish,
+            autosave,
             triggered: false,
             finish_at: None,
             started: Instant::now(),
@@ -91,6 +95,10 @@ impl QaRuntime {
 
     /// Whether the scripted scene is ready to be screenshotted yet.
     pub fn ready(&self, overlay_present: bool) -> bool {
+        if self.autosave {
+            // Scene stays up until an external QA script closes the native dialog.
+            return false;
+        }
         if self.autoupload || self.autofinish {
             self.finish_at
                 .map(|t| t.elapsed() >= Duration::from_millis(900))

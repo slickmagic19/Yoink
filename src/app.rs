@@ -115,6 +115,13 @@ enum UploadUi {
     Failed(UploadFailure),
 }
 
+/// Outcome of the Save-as dialog running on its own thread.
+enum SaveResult {
+    Saved,
+    Cancelled,
+    Failed(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToastKind {
     Success,
@@ -195,6 +202,9 @@ pub struct YoinkApp {
     upload: UploadUi,
     upload_rx: Option<Receiver<UploadEvent>>,
     upload_cancel: Option<Arc<AtomicBool>>,
+    /// Save-as dialog running on a worker thread (never blocks the UI). The
+    /// overlay is hidden while the native dialog is up so it can't cover it.
+    save_rx: Option<Receiver<SaveResult>>,
     coach_until: Option<Instant>,
     show_key_dialog: bool,
     settings_open: bool,
@@ -256,6 +266,7 @@ impl YoinkApp {
             upload: UploadUi::Idle,
             upload_rx: None,
             upload_cancel: None,
+            save_rx: None,
             coach_until: None,
             show_key_dialog: false,
             settings_open: false,
@@ -300,7 +311,7 @@ impl YoinkApp {
     // -----------------------------------------------------------------------
 
     fn start_capture(&mut self, ctx: &Context) {
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.save_rx.is_some() {
             return;
         }
         match capture::capture_virtual_screen() {
@@ -515,6 +526,9 @@ impl YoinkApp {
     // -----------------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &Context, _geo: &Geo) {
+        if self.save_rx.is_some() {
+            return;
+        }
         let (esc, ctrl_c, ctrl_s, ctrl_u, ctrl_z, ctrl_redo, enter) = ctx.input(|i| {
             let ctrl = i.modifiers.command;
             (
@@ -959,22 +973,65 @@ impl YoinkApp {
         }
     }
 
+    /// Opens the native Save-as dialog on a worker thread. The overlay is hidden
+    /// first: running the dialog synchronously froze the UI, and the fullscreen
+    /// always-on-top overlay covered the File Explorer dialog so it never appeared.
     fn save_dialog(&mut self, ctx: &Context) {
+        if self.save_rx.is_some() {
+            return;
+        }
         let Some(img) = self.export_image() else { return };
         let (human, _) = local_timestamps();
         let default_name = format!("Yoink_{human}.png");
-        let picked = rfd::FileDialog::new()
-            .set_title("Save screenshot")
-            .add_filter("PNG image", &["png"])
-            .set_file_name(&default_name)
-            .save_file();
-        let Some(mut path) = picked else { return };
-        if path.extension().is_none() {
-            path = path.with_extension("png");
-        }
-        match img.save(&path) {
-            Ok(()) => self.flash_and_close(ctx, "Saved", ToastKind::Success),
-            Err(e) => self.toast_error(ctx, format!("Could not save: {e}")),
+
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Save screenshot")
+                .add_filter("PNG image", &["png"])
+                .set_file_name(&default_name)
+                .save_file();
+            let result = match picked {
+                None => SaveResult::Cancelled,
+                Some(mut path) => {
+                    if path.extension().is_none() {
+                        path = path.with_extension("png");
+                    }
+                    match img.save(&path) {
+                        Ok(()) => SaveResult::Saved,
+                        Err(e) => SaveResult::Failed(format!("Could not save: {e}")),
+                    }
+                }
+            };
+            let _ = tx.send(result);
+        });
+        self.save_rx = Some(rx);
+        ctx.request_repaint_after(Duration::from_millis(60));
+    }
+
+    /// Polls the Save-as worker; restores the overlay once the dialog closes.
+    fn pump_save(&mut self, ctx: &Context) {
+        let Some(rx) = &self.save_rx else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.save_rx = None;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                match result {
+                    SaveResult::Saved => self.flash_and_close(ctx, "Saved", ToastKind::Success),
+                    SaveResult::Cancelled => ctx.request_repaint(),
+                    SaveResult::Failed(e) => self.toast_error(ctx, e),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.save_rx = None;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                self.toast_error(ctx, "Could not save: the save dialog closed unexpectedly.".to_owned());
+            }
         }
     }
 
@@ -1598,10 +1655,15 @@ impl YoinkApp {
         let has_key = self.api_key.is_some();
         let key_source = self.key_source.clone();
         let inner_w: f32 = if self.settings_narrow { 420.0 } else { 536.0 };
-        let max_scroll = (ctx.content_rect().height() - 160.0).max(220.0);
+        // The dialog never grows past the screen: the grouped body scrolls inside a max height.
+        let screen_h = ctx.content_rect().height();
+        let max_body = (screen_h - 210.0).max(200.0);
+        let content_w = inner_w - 12.0;
+        let card_w = content_w;
+        let card_inner = card_w - 32.0;
         let mut new_hotkey: Option<String> = None;
         let mut new_theme: Option<String> = None;
-        let mag = self.settings.magnifier;
+        let mut mag = self.settings.magnifier;
         let mut notify = self.settings.notify_on_upload;
         let mut cursor_on = self.settings.capture_cursor;
         let mut startup_on = self.startup_on;
@@ -1645,209 +1707,216 @@ impl YoinkApp {
                                 }
                             });
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
 
                         ScrollArea::vertical()
-                            .max_height(max_scroll)
+                            .id_salt("yoink-settings-scroll")
+                            .max_height(max_body)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.set_width(content_w);
+                                ui.spacing_mut().item_spacing.y = 6.0;
 
                                 // ---- CAPTURE ------------------------------------------------
                                 section_label(ui, pal, "CAPTURE");
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new("Capture hotkey")
-                                        .font(FontId::new(14.0, theme::semibold()))
-                                        .color(pal.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new("Global shortcut that opens the capture overlay from anywhere.")
-                                        .size(12.0)
-                                        .color(pal.text_secondary),
-                                );
-                                ui.add_space(4.0);
-                                let hotkey_opts: Vec<(String, &str)> = settings::HOTKEY_PRESETS
-                                    .iter()
-                                    .map(|(id, label)| ((*id).to_owned(), *label))
-                                    .collect();
-                                let segment_current = if keycombo::preset_combos(&current_hotkey).is_some() {
-                                    current_hotkey.clone()
-                                } else {
-                                    String::from("__custom__")
-                                };
-                                if let Some(picked) = segmented(ui, pal, &hotkey_opts, &segment_current) {
-                                    new_hotkey = Some(picked);
-                                }
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    let label = if recording { "Recording…" } else { "Change hotkey…" };
-                                    if pal_button(ui, pal, label, false, !recording).clicked() {
-                                        actions.push(Action::BeginHotkeyRecord);
+                                settings_card(ui, pal, card_w, |ui| {
+                                    ui.label(
+                                        RichText::new("Capture hotkey")
+                                            .font(FontId::new(14.0, theme::semibold()))
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new("Global shortcut that opens the capture overlay from anywhere.")
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                    let hotkey_opts: Vec<(String, &str)> = settings::HOTKEY_PRESETS
+                                        .iter()
+                                        .map(|(id, label)| ((*id).to_owned(), *label))
+                                        .collect();
+                                    let segment_current = if keycombo::preset_combos(&current_hotkey).is_some() {
+                                        current_hotkey.clone()
+                                    } else {
+                                        String::from("__custom__")
+                                    };
+                                    if let Some(picked) = segmented(ui, pal, &hotkey_opts, &segment_current) {
+                                        new_hotkey = Some(picked);
                                     }
-                                    if recording && pal_button(ui, pal, "Cancel", false, true).clicked() {
-                                        actions.push(Action::CancelHotkeyRecord);
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let label = if recording { "Recording…" } else { "Change hotkey…" };
+                                        if pal_button(ui, pal, label, false, !recording).clicked() {
+                                            actions.push(Action::BeginHotkeyRecord);
+                                        }
+                                        if recording && pal_button(ui, pal, "Cancel", false, true).clicked() {
+                                            actions.push(Action::CancelHotkeyRecord);
+                                        }
+                                    });
+                                    if recording {
+                                        ui.add_space(6.0);
+                                        Frame::new()
+                                            .fill(pal.accent_muted)
+                                            .stroke(Stroke::new(1.0, pal.accent))
+                                            .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
+                                            .inner_margin(Margin::symmetric(12, 10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new("Press the new hotkey combo now")
+                                                        .font(FontId::new(13.0, theme::semibold()))
+                                                        .color(pal.text_primary),
+                                                );
+                                                ui.add_space(2.0);
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(
+                                                            "Hold Ctrl, Alt, Shift or Win with a key — or press a function key such as F9. Esc cancels.",
+                                                        )
+                                                        .size(12.0)
+                                                        .color(pal.text_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    }
+                                    if !registered.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!("Active now: {registered}"))
+                                                .size(12.0)
+                                                .color(pal.text_secondary),
+                                        );
+                                    }
+                                    if let Some(err) = hotkey_error {
+                                        ui.add_space(2.0);
+                                        ui.add(Label::new(RichText::new(err).size(12.0).color(pal.error_text)).wrap());
+                                    } else if let Some(err) = hooks_err {
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!("{err}. Pick a different hotkey."))
+                                                    .size(12.0)
+                                                    .color(pal.error_text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else if registered.is_empty() && !recording {
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new("No capture hotkey is active — use the tray icon, or pick another hotkey.")
+                                                    .size(12.0)
+                                                    .color(pal.error_text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    card_divider(ui, pal);
+
+                                    toggle_setting_row(
+                                        ui,
+                                        pal,
+                                        card_inner,
+                                        "Pixel magnifier",
+                                        "Show a zoomed pixel lens with a crosshair while selecting and resizing.",
+                                        &mut mag,
+                                    );
+                                    card_divider(ui, pal);
+
+                                    toggle_setting_row(
+                                        ui,
+                                        pal,
+                                        card_inner,
+                                        "Include mouse cursor in screenshots",
+                                        "Draw the pointer into the frozen screenshot so it's in the copied, saved and uploaded image.",
+                                        &mut cursor_on,
+                                    );
+                                    card_divider(ui, pal);
+
+                                    toggle_setting_row(
+                                        ui,
+                                        pal,
+                                        card_inner,
+                                        "Launch Yoink when Windows starts",
+                                        "Starts quietly in the system tray when you sign in. Saved in your user registry — no admin needed.",
+                                        &mut startup_on,
+                                    );
+                                    if let Some(err) = startup_error {
+                                        ui.add_space(2.0);
+                                        ui.add(Label::new(RichText::new(err).size(12.0).color(pal.error_text)).wrap());
                                     }
                                 });
-                                if recording {
-                                    ui.add_space(6.0);
-                                    Frame::new()
-                                        .fill(pal.accent_muted)
-                                        .stroke(Stroke::new(1.0, pal.accent))
-                                        .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
-                                        .inner_margin(Margin::symmetric(12, 10))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
+
+                                ui.add_space(2.0);
+
+                                // ---- UPLOAD -------------------------------------------------
+                                section_label(ui, pal, "UPLOAD");
+                                settings_card(ui, pal, card_w, |ui| {
+                                    toggle_setting_row(
+                                        ui,
+                                        pal,
+                                        card_inner,
+                                        "Show Windows notification after upload",
+                                        "After a successful upload Yoink copies the link, closes the overlay and notifies you.",
+                                        &mut notify,
+                                    );
+                                    card_divider(ui, pal);
+                                    ui.label(
+                                        RichText::new("imgbb API key")
+                                            .font(FontId::new(14.0, theme::semibold()))
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.add_space(2.0);
+                                    paint_key_card(ui, pal, has_key, key_source.as_deref(), actions);
+                                });
+
+                                ui.add_space(2.0);
+
+                                // ---- APPEARANCE ---------------------------------------------
+                                section_label(ui, pal, "APPEARANCE");
+                                settings_card(ui, pal, card_w, |ui| {
+                                    let theme_opts: Vec<(String, &str)> = settings::THEME_PRESETS
+                                        .iter()
+                                        .map(|(id, label)| ((*id).to_owned(), *label))
+                                        .collect();
+                                    let theme_right_w = 190.0_f32.min(card_inner * 0.5);
+                                    setting_row(
+                                        ui,
+                                        (card_inner - theme_right_w - 8.0).max(120.0),
+                                        theme_right_w,
+                                        |ui| {
                                             ui.label(
-                                                RichText::new("Press the new hotkey combo now")
-                                                    .font(FontId::new(13.0, theme::semibold()))
+                                                RichText::new("Theme")
+                                                    .font(FontId::new(14.0, theme::semibold()))
                                                     .color(pal.text_primary),
                                             );
-                                            ui.add_space(2.0);
                                             ui.add(
                                                 Label::new(
                                                     RichText::new(
-                                                        "Hold Ctrl, Alt, Shift or Win with a key — or press a function key such as F9. Esc cancels.",
+                                                        "Dialogs follow this setting. The capture overlay stays dark for legibility.",
                                                     )
                                                     .size(12.0)
                                                     .color(pal.text_secondary),
                                                 )
                                                 .wrap(),
                                             );
-                                        });
-                                }
-                                if !registered.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!("Active now: {registered}"))
-                                            .size(12.0)
-                                            .color(pal.text_secondary),
+                                        },
+                                        |ui| {
+                                            if let Some(picked) = segmented(ui, pal, &theme_opts, &current_theme) {
+                                                new_theme = Some(picked);
+                                            }
+                                        },
                                     );
-                                }
-                                if let Some(err) = hotkey_error {
-                                    ui.add_space(2.0);
-                                    ui.add(
-                                        Label::new(RichText::new(err).size(12.0).color(pal.error_text)).wrap(),
-                                    );
-                                } else if let Some(err) = hooks_err {
-                                    ui.add_space(2.0);
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(format!("{err}. Pick a different hotkey."))
-                                                .size(12.0)
-                                                .color(pal.error_text),
-                                        )
-                                        .wrap(),
-                                    );
-                                } else if registered.is_empty() && !recording {
-                                    ui.add_space(2.0);
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new("No capture hotkey is active — use the tray icon, or pick another hotkey.")
-                                                .size(12.0)
-                                                .color(pal.error_text),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                ui.add_space(4.0);
-
-                                // Include mouse cursor switch.
-                                toggle_setting_row(
-                                    ui,
-                                    pal,
-                                    inner_w,
-                                    "Include mouse cursor in screenshots",
-                                    "Draw the pointer into the frozen screenshot so it's in the copied, saved and uploaded image.",
-                                    &mut cursor_on,
-                                );
-                                ui.add_space(4.0);
-
-                                // Launch at startup switch.
-                                toggle_setting_row(
-                                    ui,
-                                    pal,
-                                    inner_w,
-                                    "Launch Yoink when Windows starts",
-                                    "Starts quietly in the system tray when you sign in. Saved in your user registry — no admin needed.",
-                                    &mut startup_on,
-                                );
-                                if let Some(err) = startup_error {
-                                    ui.add_space(2.0);
-                                    ui.add(
-                                        Label::new(RichText::new(err).size(12.0).color(pal.error_text)).wrap(),
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                divider(ui, pal);
-                                ui.add_space(4.0);
-
-                                // ---- UPLOAD -------------------------------------------------
-                                section_label(ui, pal, "UPLOAD");
-                                ui.add_space(2.0);
-                                toggle_setting_row(
-                                    ui,
-                                    pal,
-                                    inner_w,
-                                    "Show Windows notification after upload",
-                                    "After a successful upload Yoink copies the link, closes the overlay and notifies you.",
-                                    &mut notify,
-                                );
-                                ui.add_space(6.0);
-
-                                // imgbb API key card: text block on top, actions on their own row below.
-                                ui.label(
-                                    RichText::new("imgbb API key")
-                                        .font(FontId::new(14.0, theme::semibold()))
-                                        .color(pal.text_primary),
-                                );
-                                ui.add_space(2.0);
-                                paint_key_card(ui, pal, has_key, key_source.as_deref(), actions);
-                                ui.add_space(4.0);
-                                divider(ui, pal);
-                                ui.add_space(4.0);
-
-                                // ---- APPEARANCE ---------------------------------------------
-                                section_label(ui, pal, "APPEARANCE");
-                                ui.add_space(2.0);
-                                let theme_opts: Vec<(String, &str)> = settings::THEME_PRESETS
-                                    .iter()
-                                    .map(|(id, label)| ((*id).to_owned(), *label))
-                                    .collect();
-                                let theme_right_w = 190.0_f32.min(inner_w * 0.5);
-                                setting_row(
-                                    ui,
-                                    (inner_w - theme_right_w - 8.0).max(120.0),
-                                    theme_right_w,
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("Theme")
-                                                .font(FontId::new(14.0, theme::semibold()))
-                                                .color(pal.text_primary),
-                                        );
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(
-                                                    "Dialogs follow this setting. The capture overlay stays dark for legibility.",
-                                                )
-                                                .size(12.0)
-                                                .color(pal.text_secondary),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                    |ui| {
-                                        if let Some(picked) = segmented(ui, pal, &theme_opts, &current_theme) {
-                                            new_theme = Some(picked);
-                                        }
-                                    },
-                                );
-                                ui.add_space(4.0);
+                                });
                             });
 
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         divider(ui, pal);
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Changes apply immediately.")
@@ -2206,7 +2275,7 @@ impl YoinkApp {
                 self.tool = None;
                 self.qa_cursor = Some(Pos2::new(sel.x0 + 322.0 * scale, sel.y0 + 148.0 * scale));
             }
-            "annotate" | "live" => paint_scene(self),
+            "annotate" | "live" | "savedialog" => paint_scene(self),
             "palette" => {
                 paint_scene(self);
                 self.palette_open = true;
@@ -2514,6 +2583,28 @@ fn divider(ui: &mut Ui, pal: theme::Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, pal.border_emphasized));
 }
+
+/// Astryx container card for one Settings group: body fill, hairline border, container radius.
+fn settings_card(ui: &mut Ui, pal: theme::Palette, width: f32, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(pal.body)
+        .stroke(Stroke::new(1.0, pal.border_emphasized))
+        .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width((width - 32.0).max(120.0));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui);
+        });
+}
+
+/// Spacing + hairline between rows inside a settings card.
+fn card_divider(ui: &mut Ui, pal: theme::Palette) {
+    ui.add_space(4.0);
+    divider(ui, pal);
+    ui.add_space(4.0);
+}
+
 
 /// Astryx focus ring: 2px accent stroke offset 3px outside the control.
 fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: u8, color: Color32) {
@@ -3123,6 +3214,7 @@ impl eframe::App for YoinkApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_hooks(ctx);
         self.pump_upload(ctx);
+        self.pump_save(ctx);
 
         if let Some(toast) = &self.toast {
             if Instant::now() >= toast.until {
@@ -3205,6 +3297,13 @@ impl YoinkApp {
                 qa.triggered = true;
             }
             self.start_upload(ctx);
+        }
+        let autosave = self.qa.as_ref().map(|q| q.autosave).unwrap_or(false);
+        if autosave && !triggered && frames >= 10 && self.capture.is_some() {
+            if let Some(qa) = &mut self.qa {
+                qa.triggered = true;
+            }
+            self.save_dialog(ctx);
         }
         if autofinish && !triggered && started_ms >= 900 {
             let esc_scene = self.qa.as_ref().map(|q| q.scene == "esc-tray").unwrap_or(false);
