@@ -1,24 +1,24 @@
-Yoink selftest 1.2.2
+Yoink selftest 1.2.3
 result: PASS
-elapsed: 913 ms
+elapsed: 1049 ms
 
-[PASS] capture: live 1280x800 px, scale 1.00, 1 monitor(s) in 33 ms
+[PASS] capture: live 1280x800 px, scale 1.00, 1 monitor(s) in 37 ms
 [PASS] export: rendered selection 612x271 → qa/selftest\export.png (saved)
-[PASS] compress(export): 61 KB → 61 KB (image/png), 612×271
-[PASS] compress(noisy 1400×900, limit 1.5 MB): 4.1 MB → 1.3 MB (image/jpeg qSome(65)) at 1400×900 in 730 ms; ladder: PNG was 4.1 MB (limit 1.4 MB) — optimizing | JPEG q65 at 1400×900
+[PASS] compress(export): 60 KB → 60 KB (image/png), 612×271
+[PASS] compress(noisy 1400×900, limit 1.5 MB): 4.1 MB → 1.3 MB (image/jpeg qSome(65)) at 1400×900 in 860 ms; ladder: PNG was 4.1 MB (limit 1.4 MB) — optimizing | JPEG q65 at 1400×900
 [PASS] all payloads are under imgbb's 32 MB limit (32.0 MB)
-[PASS] upload(mock): http://127.0.0.1:50444/1/upload → https://i.ibb.co/selftest/yoink-selftest.png · 6 progress events · request body 86 KB · elapsed 12 ms
+[PASS] upload(mock): http://127.0.0.1:7016/1/upload → https://i.ibb.co/selftest/yoink-selftest.png · 6 progress events · request body 86 KB · elapsed 11 ms
 [PASS] cancel: a pre-cancelled upload stops without sending
 [PASS] secrets: Windows Credential Manager roundtrip ok; DPAPI file roundtrip ok (no plaintext at rest)
 [PASS] settings: defaults (magnifier off, notify on, cursor capture off) + toggles roundtrip (hotkey=prtsc, theme=system)
 [PASS] settings layout: key card text column 454 px (wide) / 338 px (narrow), actions on a separate row; render states dark/light/narrow × saved/no-key
 [PASS] notify(mock): enabled → shown (title="Link copied to clipboard" body=https://i.ibb.co/demo/yoink-selftest.png) · disabled → skipped-by-setting · backend calls=1
 [PASS] notify(real): Windows toast API accepted the notification
-[PASS] cursor: 22×30 pointer stamped → 174 px painted, 174 px changed in exported 612×271 crop (system pointer 32×32 at 640,220)
+[PASS] cursor: 22×30 pointer stamped → 174 px painted, 174 px changed in exported 612×271 crop (system pointer 32×32 at 780,520)
 [PASS] startup: Run key roundtrip ok (write → read → remove); real "Yoink" value is currently present
 [PASS] hotkeys: 'shift + ctrl + k' → Ctrl+Shift+K; bare key rejected=true; reserved Alt+F4 rejected=true; F9 valid=true; preset+custom bindings ok=true
 [PASS] esc flow: select → CloseOverlay → overlay_closed=true · text edit → CancelText (selection kept) → CloseOverlay → overlay_closed=true
-[PASS] update policy: current v1.2.2 · 9.9.9 newer=true · same-version newer=false · parse v2.3.4=true
-[PASS] update(mock): http://127.0.0.1:50446/releases/latest → v9.9.9 · asset=yoink.exe · newer=true
+[PASS] update policy: current v1.2.3 · 9.9.9 newer=true · same-version newer=false · parse v2.3.4=true
+[PASS] update(mock): http://127.0.0.1:7018/releases/latest → v9.9.9 · asset=yoink.exe · newer=true
 [PASS] update swap: replaced exe=true · backup cleaned=true
 [PASS] fixture: 640×400 desktop generated

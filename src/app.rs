@@ -3707,17 +3707,24 @@ fn find_visible_hwnd() -> windows_sys::Win32::Foundation::HWND {
     ctx.1
 }
 
-/// Belt-and-braces: removes the Win32 frame styles from the overlay window.
+/// Belt-and-braces: removes the Win32 frame styles from the overlay window and
+/// pins its *client* area onto the exact physical screen bounds.
 /// A borderless window that keeps WS_BORDER | WS_DLGFRAME (what winit leaves
 /// behind) still has a non-client "caption" strip, so dragging the top edge
 /// moves the overlay. Turning it into a pure WS_POPUP makes every pixel client
-/// area: no resize arrows, no window drags, only selection drags.
+/// area: no resize arrows, no window drags, only selection drags. Even then a
+/// popup can keep a 1px non-client sliver at the top, which shows up as an
+/// uncovered bright line where clicks never reach the canvas, so the window is
+/// re-placed with the non-client offsets compensated to cover `origin..size`.
 #[cfg(windows)]
-fn strip_overlay_resize_frame() -> bool {
+fn strip_overlay_resize_frame(origin: (i32, i32), size: (i32, i32)) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, WS_BORDER, WS_CAPTION,
-        WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GetClientRect, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW,
+        SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        SWP_NOSIZE, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
     };
     unsafe {
         let hwnd = find_visible_hwnd();
@@ -3746,11 +3753,48 @@ fn strip_overlay_resize_frame() -> bool {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
+
+        // Measure how much non-client margin the window still carries and grow
+        // the outer rect by exactly that much so the client rect == the screen.
+        let mut wr: RECT = std::mem::zeroed();
+        let mut cr: RECT = std::mem::zeroed();
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+            return true;
+        }
+        ClientToScreen(hwnd, &mut pt);
+        let (cw, ch) = (cr.right - cr.left, cr.bottom - cr.top);
+        if cw <= 0 || ch <= 0 {
+            return true;
+        }
+        let left = pt.x - wr.left;
+        let top = pt.y - wr.top;
+        let right = wr.right - (pt.x + cw);
+        let bottom = wr.bottom - (pt.y + ch);
+        let want_x = origin.0 - left;
+        let want_y = origin.1 - top;
+        let want_w = size.0 + left + right;
+        let want_h = size.1 + top + bottom;
+        if wr.left != want_x
+            || wr.top != want_y
+            || wr.right - wr.left != want_w
+            || wr.bottom - wr.top != want_h
+        {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                want_x,
+                want_y,
+                want_w,
+                want_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         true
     }
 }
 #[cfg(not(windows))]
-fn strip_overlay_resize_frame() -> bool {
+fn strip_overlay_resize_frame(_origin: (i32, i32), _size: (i32, i32)) -> bool {
     false
 }
 
@@ -3903,15 +3947,21 @@ impl eframe::App for YoinkApp {
         if self.capture.is_some() && !self.dialog_open() && self.save_rx.is_none() {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
-        if self.capture.is_some()
-            && !self.dialog_open()
-            && self.save_rx.is_none()
-            && Instant::now() >= self.focus_retry_at
-        {
-            self.focus_retry_at = Instant::now() + Duration::from_millis(400);
-            strip_overlay_resize_frame();
+        let overlay_bounds = match (&self.capture, self.dialog_open(), self.save_rx.is_some()) {
+            (Some(c), false, false) => Some(((c.origin.0, c.origin.1), (c.width() as i32, c.height() as i32))),
+            _ => None,
+        };
+        if let Some((origin, size)) = overlay_bounds.filter(|_| Instant::now() >= self.focus_retry_at) {
+            let applied = strip_overlay_resize_frame(origin, size);
+            // Until the window exists, retry quickly so the overlay lands on the
+            // exact screen rect on its first visible frame.
+            self.focus_retry_at =
+                Instant::now() + if applied { Duration::from_millis(400) } else { Duration::from_millis(30) };
+            if !applied {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-            if !focused {
+            if applied && !focused {
                 // Another window stole focus mid-capture: pull the overlay back to
                 // the front so drags and clicks keep landing on it, not behind it.
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
