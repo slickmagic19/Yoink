@@ -3680,25 +3680,79 @@ fn paint_size_badge(painter: &egui::Painter, sel: SelRect, sel_l: Rect, screen: 
 /// window so the OS never shows resize arrows along its edges (the overlay is
 /// non-resizable anyway; edges must start a selection, not resize the window).
 #[cfg(windows)]
-fn strip_overlay_resize_frame() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+unsafe extern "system" fn find_visible_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
+    let ctx = &mut *(lparam as *mut (u32, windows_sys::Win32::Foundation::HWND));
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == ctx.0 && IsWindowVisible(hwnd) != 0 {
+        ctx.1 = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// Finds our visible top-level window by process id (works even when the window
+/// isn't the active one, unlike GetActiveWindow).
+#[cfg(windows)]
+fn find_visible_hwnd() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let mut ctx: (u32, windows_sys::Win32::Foundation::HWND) = (std::process::id(), std::ptr::null_mut());
+    unsafe {
+        EnumWindows(Some(find_visible_proc), &mut ctx as *mut _ as isize);
+    }
+    ctx.1
+}
+
+/// Belt-and-braces: removes the Win32 frame styles from the overlay window.
+/// A borderless window that keeps WS_BORDER | WS_DLGFRAME (what winit leaves
+/// behind) still has a non-client "caption" strip, so dragging the top edge
+/// moves the overlay. Turning it into a pure WS_POPUP makes every pixel client
+/// area: no resize arrows, no window drags, only selection drags.
+#[cfg(windows)]
+fn strip_overlay_resize_frame() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_MAXIMIZEBOX, WS_THICKFRAME,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, WS_BORDER, WS_CAPTION,
+        WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     unsafe {
-        let hwnd = GetActiveWindow();
+        let hwnd = find_visible_hwnd();
         if hwnd.is_null() {
-            return;
+            return false;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let cleaned = style & !(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        let cleaned = (style
+            & !(WS_THICKFRAME
+                | WS_MAXIMIZEBOX
+                | WS_MINIMIZEBOX
+                | WS_SYSMENU
+                | WS_BORDER
+                | WS_DLGFRAME
+                | WS_CAPTION))
+            | WS_POPUP;
         if cleaned != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, cleaned as isize);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
+        true
     }
 }
 #[cfg(not(windows))]
-fn strip_overlay_resize_frame() {}
+fn strip_overlay_resize_frame() -> bool {
+    false
+}
 
 #[cfg(windows)]
 fn grab_mouse_capture() {
@@ -3846,6 +3900,9 @@ impl eframe::App for YoinkApp {
         self.pump_save(ctx);
         self.pump_update(ctx);
         self.maybe_check_updates(ctx);
+        if self.capture.is_some() && !self.dialog_open() && self.save_rx.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
         if self.capture.is_some()
             && !self.dialog_open()
             && self.save_rx.is_none()
