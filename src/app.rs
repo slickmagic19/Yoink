@@ -263,6 +263,11 @@ pub struct YoinkApp {
     hotkey_error: Option<String>,
     /// Narrow QA width for the Settings dialog.
     settings_narrow: bool,
+    /// Cached magnifier lens texture (rebuilt only when the cursor pixel changes).
+    mag_tex: std::cell::RefCell<Option<TextureHandle>>,
+    mag_key: std::cell::Cell<(i32, i32)>,
+    /// Throttles re-asserting overlay focus/always-on-top while capturing.
+    focus_retry_at: Instant,
 }
 
 impl YoinkApp {
@@ -338,6 +343,9 @@ impl YoinkApp {
             recording_hotkey: false,
             hotkey_error: None,
             settings_narrow: false,
+            mag_tex: std::cell::RefCell::new(None),
+            mag_key: std::cell::Cell::new((i32::MIN, i32::MIN)),
+            focus_retry_at: Instant::now(),
         };
 
         if let Some(qa) = qa {
@@ -388,10 +396,18 @@ impl YoinkApp {
                 }
             }
         }
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-            [cap.width() as usize, cap.height() as usize],
-            cap.image.as_raw(),
-        );
+        // Screenshots are opaque, so build Color32 pixels directly (skips the
+        // per-pixel un-multiply pass of from_rgba_unmultiplied).
+        let raw = cap.image.as_raw();
+        let mut pixels = Vec::with_capacity((cap.width() * cap.height()) as usize);
+        for p in raw.as_chunks::<4>().0 {
+            pixels.push(if p[3] == 255 {
+                egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], 255)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])
+            });
+        }
+        let color_image = egui::ColorImage::new([cap.width() as usize, cap.height() as usize], pixels);
         let tex = ctx.load_texture("yoink-capture", color_image, TextureOptions::LINEAR);
         let scale = cap.scale;
         let size = Vec2::new(cap.width() as f32 / scale, cap.height() as f32 / scale);
@@ -438,6 +454,7 @@ impl YoinkApp {
     }
 
     fn close_overlay(&mut self, ctx: &Context) {
+        release_mouse_capture();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.reset_selection();
         self.settings_open = false;
@@ -794,6 +811,7 @@ impl YoinkApp {
         }
 
         if pressed && !over_chrome {
+            grab_mouse_capture();
             if self.palette_open {
                 self.palette_open = false;
                 return;
@@ -865,6 +883,7 @@ impl YoinkApp {
         }
 
         if released {
+            release_mouse_capture();
             match self.drag {
                 Drag::Creating { .. } => {
                     if let Some(sel) = self.selection {
@@ -1529,13 +1548,23 @@ impl YoinkApp {
             if show_mag {
                 if let Some(cursor_l) = self.cursor_logical(ctx, scale) {
                     if !geo.pointer_over(cursor_l) {
-                        paint_magnifier(ctx, &painter, cap, cursor_l, screen, scale);
+                        paint_magnifier(
+                            ctx,
+                            &painter,
+                            cap,
+                            cursor_l,
+                            screen,
+                            scale,
+                            &self.mag_tex,
+                            &self.mag_key,
+                        );
                     }
                 }
             }
         } else {
             painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 72));
-            if !self.dialog_open() {
+            let pointer_down = ctx.input(|i| i.pointer.any_down());
+            if !self.dialog_open() && !pointer_down && matches!(self.drag, Drag::None) {
                 paint_hint(&painter, screen, self.qa.as_ref().map(|q| q.scene.as_str()));
             }
         }
@@ -1708,7 +1737,12 @@ impl YoinkApp {
 
         // One-time coach hint right after the first selection of a session.
         if let Some(until) = self.coach_until {
-            if Instant::now() < until && !self.dialog_open() && self.annotations.is_empty() {
+            if Instant::now() < until
+                && !self.dialog_open()
+                && self.annotations.is_empty()
+                && matches!(self.drag, Drag::None)
+                && !ctx.input(|i| i.pointer.any_down())
+            {
                 let left = until.saturating_duration_since(Instant::now()).as_secs_f32();
                 let alpha = (left / 0.5).clamp(0.0, 1.0);
                 Area::new(Id::unique("yoink-coach"))
@@ -3683,6 +3717,31 @@ fn paint_size_badge(painter: &egui::Painter, sel: SelRect, sel_l: Rect, screen: 
     painter.galley(rect.min + pad, galley, DARK.text_primary);
 }
 
+/// Keeps all mouse events routed to the overlay while a drag is in progress, even
+/// if the pointer leaves the window; without it clicks could fall through to
+/// windows behind the overlay.
+#[cfg(windows)]
+fn grab_mouse_capture() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetCapture};
+    unsafe {
+        let hwnd = GetActiveWindow();
+        if !hwnd.is_null() {
+            SetCapture(hwnd);
+        }
+    }
+}
+#[cfg(windows)]
+fn release_mouse_capture() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    unsafe {
+        ReleaseCapture();
+    }
+}
+#[cfg(not(windows))]
+fn grab_mouse_capture() {}
+#[cfg(not(windows))]
+fn release_mouse_capture() {}
+
 fn paint_hint(painter: &egui::Painter, screen: Rect, qa_scene: Option<&str>) {
     let _ = qa_scene;
     let text = "Drag to select an area  ·  Esc to cancel";
@@ -3704,6 +3763,7 @@ fn paint_hint(painter: &egui::Painter, screen: Rect, qa_scene: Option<&str>) {
     painter.galley(rect.min + pad, galley, DARK.text_primary);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_magnifier(
     ctx: &Context,
     painter: &egui::Painter,
@@ -3711,22 +3771,36 @@ fn paint_magnifier(
     cursor_l: Pos2,
     screen: Rect,
     scale: f32,
+    tex: &std::cell::RefCell<Option<TextureHandle>>,
+    key: &std::cell::Cell<(i32, i32)>,
 ) {
     let cx = (cursor_l.x * scale).round() as i32;
     let cy = (cursor_l.y * scale).round() as i32;
     let n = (MAG_HALF * 2 + 1) as u32;
-    let mut buf = vec![0u8; (n * n * 4) as usize];
-    for j in 0..n {
-        for i in 0..n {
-            let sx = (cx - MAG_HALF + i as i32).clamp(0, cap.width() as i32 - 1) as u32;
-            let sy = (cy - MAG_HALF + j as i32).clamp(0, cap.height() as i32 - 1) as u32;
-            let p = cap.image.get_pixel(sx, sy);
-            let idx = ((j * n + i) * 4) as usize;
-            buf[idx..idx + 4].copy_from_slice(&p.0);
+    // Rebuild the lens texture only when the cursor moved to a different pixel.
+    if key.get() != (cx, cy) || tex.borrow().is_none() {
+        key.set((cx, cy));
+        let mut buf = vec![0u8; (n * n * 4) as usize];
+        for j in 0..n {
+            for i in 0..n {
+                let sx = (cx - MAG_HALF + i as i32).clamp(0, cap.width() as i32 - 1) as u32;
+                let sy = (cy - MAG_HALF + j as i32).clamp(0, cap.height() as i32 - 1) as u32;
+                let p = cap.image.get_pixel(sx, sy);
+                let idx = ((j * n + i) * 4) as usize;
+                buf[idx..idx + 4].copy_from_slice(&p.0);
+            }
+        }
+        let mini = egui::ColorImage::from_rgba_unmultiplied([n as usize, n as usize], &buf);
+        let mut slot = tex.borrow_mut();
+        match slot.as_mut() {
+            Some(h) => h.set(mini, TextureOptions::NEAREST),
+            None => *slot = Some(ctx.load_texture("yoink-magnifier", mini, TextureOptions::NEAREST)),
         }
     }
-    let mini = egui::ColorImage::from_rgba_unmultiplied([n as usize, n as usize], &buf);
-    let mtex = ctx.load_texture("yoink-magnifier", mini, TextureOptions::NEAREST);
+    let mtex_id = match tex.borrow().as_ref() {
+        Some(h) => h.id(),
+        None => return,
+    };
 
     let size = n as f32 * MAG_ZOOM;
     let offset = Vec2::new(24.0, 28.0);
@@ -3739,7 +3813,7 @@ fn paint_magnifier(
     }
     let rect = Rect::from_min_size(pos, Vec2::splat(size));
     painter.rect_filled(rect.expand(4.0), CornerRadius::same(10), Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x22, 0xF5));
-    painter.image(mtex.id(), rect, UV_FULL, Color32::WHITE);
+    painter.image(mtex_id, rect, UV_FULL, Color32::WHITE);
     let c = rect.center();
     painter.line_segment([Pos2::new(c.x, rect.min.y), Pos2::new(c.x, rect.max.y)], Stroke::new(1.5, ACCENT_BORDER));
     painter.line_segment([Pos2::new(rect.min.x, c.y), Pos2::new(rect.max.x, c.y)], Stroke::new(1.5, ACCENT_BORDER));
@@ -3792,6 +3866,20 @@ impl eframe::App for YoinkApp {
         self.pump_save(ctx);
         self.pump_update(ctx);
         self.maybe_check_updates(ctx);
+        if self.capture.is_some()
+            && !self.dialog_open()
+            && self.save_rx.is_none()
+            && Instant::now() >= self.focus_retry_at
+        {
+            self.focus_retry_at = Instant::now() + Duration::from_millis(400);
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+            if !focused {
+                // Another window stole focus mid-capture: pull the overlay back to
+                // the front so drags and clicks keep landing on it, not behind it.
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        }
         if let Some(at) = self.update_exit_at {
             if Instant::now() >= at {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

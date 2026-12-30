@@ -95,12 +95,20 @@ pub fn run(out_dir: &Path) -> i32 {
     }
 
     // 1. Live capture.
+    let cap_t0 = Instant::now();
     let cap = match capture::capture_virtual_screen() {
         Ok(c) => {
+            let cap_ms = cap_t0.elapsed().as_millis();
             ok &= step(
                 &mut lines,
                 true,
-                format!("capture: live {}x{} px, scale {:.2}, {} monitor(s)", cap_w(&c), cap_h(&c), c.scale, c.monitors.len()),
+                format!(
+                    "capture: live {}x{} px, scale {:.2}, {} monitor(s) in {cap_ms} ms",
+                    cap_w(&c),
+                    cap_h(&c),
+                    c.scale,
+                    c.monitors.len()
+                ),
             );
             c
         }

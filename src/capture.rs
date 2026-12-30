@@ -63,6 +63,17 @@ pub fn capture_virtual_screen() -> Result<Capture, String> {
 
     let width = (max_x - min_x).max(1) as u32;
     let height = (max_y - min_y).max(1) as u32;
+
+    // Fast path: a single monitor needs no canvas allocation or copy at all.
+    if screens.len() == 1 {
+        let shot = screens[0].capture().map_err(|e| format!("Screen capture failed: {e}"))?;
+        let (sw, sh) = (shot.width(), shot.height());
+        let rgba = image::RgbaImage::from_raw(sw, sh, shot.into_raw())
+            .ok_or_else(|| "Capture buffer had an unexpected size".to_owned())?;
+        let scale = if monitors[0].scale > 0.0 { monitors[0].scale } else { 1.0 };
+        return Ok(Capture { image: rgba, origin: (min_x, min_y), scale, monitors });
+    }
+
     let mut canvas = RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
 
     for (s, m) in screens.iter().zip(monitors.iter()) {
