@@ -241,7 +241,6 @@ pub struct YoinkApp {
     /// QA hook: `YOINK_AUTO_UPDATE=1` checks at launch, installs a newer release
     /// automatically, and a relaunched up-to-date build writes `YOINK_AUTO_MARKER`.
     auto_update: bool,
-    coach_until: Option<Instant>,
     show_key_dialog: bool,
     settings_open: bool,
     settings: Settings,
@@ -324,7 +323,6 @@ impl YoinkApp {
                 + Duration::from_millis(if auto_update { 600 } else { 3000 }),
             update_exit_at: None,
             auto_update,
-            coach_until: None,
             show_key_dialog: false,
             settings_open: false,
             settings,
@@ -414,6 +412,10 @@ impl YoinkApp {
         let pos = Pos2::new(cap.origin.0 as f32 / scale, cap.origin.1 as f32 / scale);
 
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        // Non-resizable: without this, Windows treats the top/edge pixels as a
+        // resize border, showing resize arrows and resizing the overlay instead
+        // of starting a selection.
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
@@ -444,7 +446,6 @@ impl YoinkApp {
         }
         self.upload = UploadUi::Idle;
         self.upload_rx = None;
-        self.coach_until = None;
         self.pending_close = None;
         self.show_key_dialog = false;
         self.key_input.clear();
@@ -889,8 +890,6 @@ impl YoinkApp {
                     if let Some(sel) = self.selection {
                         if sel.width_px() < 3 || sel.height_px() < 3 {
                             self.selection = None;
-                        } else if self.coach_until.is_none() && self.annotations.is_empty() {
-                            self.coach_until = Some(Instant::now() + Duration::from_millis(5200));
                         }
                     }
                     self.drag = Drag::None;
@@ -1732,44 +1731,6 @@ impl YoinkApp {
                         self.commit_text();
                     }
                 }
-            }
-        }
-
-        // One-time coach hint right after the first selection of a session.
-        if let Some(until) = self.coach_until {
-            if Instant::now() < until
-                && !self.dialog_open()
-                && self.annotations.is_empty()
-                && matches!(self.drag, Drag::None)
-                && !ctx.input(|i| i.pointer.any_down())
-            {
-                let left = until.saturating_duration_since(Instant::now()).as_secs_f32();
-                let alpha = (left / 0.5).clamp(0.0, 1.0);
-                Area::new(Id::unique("yoink-coach"))
-                    .order(Order::Foreground)
-                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 24.0))
-                    .show(ctx, |ui| {
-                        Frame::new()
-                            .fill(Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x22, (0xF0 as f32 * alpha) as u8))
-                            .stroke(Stroke::new(1.0, DARK.border_emphasized))
-                            .corner_radius(CornerRadius::same(theme::radius::ELEMENT))
-                            .shadow(theme::elevation::low_dark())
-                            .inner_margin(Margin::symmetric(14, 9))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Annotate with the tools on the right — or copy, save or upload below.")
-                                            .size(13.0)
-                                            .color(Color32::from_rgba_premultiplied(0xDF, 0xE2, 0xE5, (0xFF as f32 * alpha) as u8)),
-                                    );
-                                    ui.label(
-                                        RichText::new("1–5 pick tools · Enter copies · Esc cancels")
-                                            .size(12.0)
-                                            .color(Color32::from_rgba_premultiplied(0xB0, 0xB5, 0xBB, (0xFF as f32 * alpha) as u8)),
-                                    );
-                                });
-                            });
-                    });
             }
         }
 
@@ -2889,11 +2850,6 @@ impl YoinkApp {
                 paint_scene(self);
                 self.palette_open = true;
             }
-            "coach" => {
-                self.selection = Some(sel);
-                self.tool = None;
-                self.coach_until = Some(Instant::now() + Duration::from_secs(30));
-            }
             "optimizing" => {
                 paint_scene(self);
                 self.upload = UploadUi::Optimizing;
@@ -3720,6 +3676,30 @@ fn paint_size_badge(painter: &egui::Painter, sel: SelRect, sel_l: Rect, screen: 
 /// Keeps all mouse events routed to the overlay while a drag is in progress, even
 /// if the pointer leaves the window; without it clicks could fall through to
 /// windows behind the overlay.
+/// Belt-and-braces: removes the Win32 thick frame / maximize box from the overlay
+/// window so the OS never shows resize arrows along its edges (the overlay is
+/// non-resizable anyway; edges must start a selection, not resize the window).
+#[cfg(windows)]
+fn strip_overlay_resize_frame() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    };
+    unsafe {
+        let hwnd = GetActiveWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let cleaned = style & !(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        if cleaned != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, cleaned as isize);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn strip_overlay_resize_frame() {}
+
 #[cfg(windows)]
 fn grab_mouse_capture() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetCapture};
@@ -3872,6 +3852,7 @@ impl eframe::App for YoinkApp {
             && Instant::now() >= self.focus_retry_at
         {
             self.focus_retry_at = Instant::now() + Duration::from_millis(400);
+            strip_overlay_resize_frame();
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
             if !focused {
                 // Another window stole focus mid-capture: pull the overlay back to
@@ -3900,15 +3881,6 @@ impl eframe::App for YoinkApp {
                 self.close_overlay(ctx);
             } else {
                 ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
-            }
-        }
-        if let Some(until) = self.coach_until {
-            if Instant::now() >= until {
-                self.coach_until = None;
-            } else {
-                ctx.request_repaint_after(
-                    until.saturating_duration_since(Instant::now()).min(Duration::from_millis(80)),
-                );
             }
         }
         self.drive_qa(ctx);

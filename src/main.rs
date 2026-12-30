@@ -94,6 +94,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Yoink")
             .with_app_id("yoink")
             .with_decorations(false)
+            .with_resizable(false)
             .with_always_on_top()
             .with_visible(false)
             .with_taskbar(false)
