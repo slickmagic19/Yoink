@@ -17,6 +17,8 @@ const $ = (id) => document.getElementById(id);
 const state = {
   result: null,
   canvas: null,
+  originalCanvas: null,
+  cropped: false,
   uploading: false,
   cancelled: false,
   lastStage: 'Preparing…',
@@ -49,7 +51,7 @@ async function imageFromDataUrl(dataUrl) {
 }
 
 function setEnabled(enabled) {
-  for (const id of ['btnCopy', 'btnSave', 'btnUpload']) $(id).disabled = !enabled;
+  for (const id of ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload']) $(id).disabled = !enabled;
 }
 
 async function init() {
@@ -83,10 +85,187 @@ async function init() {
     $('expired').classList.remove('hidden');
     return;
   }
+  state.originalCanvas = state.canvas;
   $('loading').classList.add('hidden');
   $('previewWrap').classList.remove('hidden');
   setEnabled(true);
 }
+
+// ---- Crop ------------------------------------------------------------------
+
+const imgEl = $('shot');
+const overlay = $('cropOverlay');
+const cropBox = $('cropBox');
+const cropBadge = $('cropBadge');
+const cropBar = $('cropBar');
+const cropDoneBar = $('cropDoneBar');
+const btnCropApply = $('btnCropApply');
+
+const crop = { active: false, rect: null, mode: null, startX: 0, startY: 0, orig: null };
+
+function dispSize() {
+  const r = imgEl.getBoundingClientRect();
+  return { w: r.width, h: r.height };
+}
+
+function scaleToNatural() {
+  const d = dispSize();
+  return {
+    sx: state.canvas.width / Math.max(d.w, 1),
+    sy: state.canvas.height / Math.max(d.h, 1),
+  };
+}
+
+function clampRect(r) {
+  const d = dispSize();
+  const min = 4;
+  const x = Math.min(Math.max(0, r.x), Math.max(0, d.w - min));
+  const y = Math.min(Math.max(0, r.y), Math.max(0, d.h - min));
+  const w = Math.min(Math.max(min, r.w), d.w - x);
+  const h = Math.min(Math.max(min, r.h), d.h - y);
+  return { x, y, w, h };
+}
+
+function paintCrop() {
+  if (!crop.rect) {
+    cropBox.classList.add('hidden');
+    btnCropApply.disabled = true;
+    return;
+  }
+  cropBox.classList.remove('hidden');
+  const r = crop.rect;
+  cropBox.style.left = r.x + 'px';
+  cropBox.style.top = r.y + 'px';
+  cropBox.style.width = r.w + 'px';
+  cropBox.style.height = r.h + 'px';
+  const { sx, sy } = scaleToNatural();
+  cropBadge.textContent = `${Math.max(1, Math.round(r.w * sx))} × ${Math.max(1, Math.round(r.h * sy))} px`;
+  btnCropApply.disabled = r.w < 6 || r.h < 6;
+}
+
+function startCrop() {
+  if (!state.canvas || crop.active || state.uploading) return;
+  crop.active = true;
+  crop.mode = null;
+  crop.rect = null; // selection starts empty: the user drags the area to keep
+  overlay.classList.remove('hidden');
+  cropBar.classList.remove('hidden');
+  cropDoneBar.classList.add('hidden');
+  document.body.classList.add('cropping');
+  setEnabled(false);
+  $('btnCrop').disabled = true;
+  paintCrop();
+}
+
+function endCrop() {
+  crop.active = false;
+  crop.mode = null;
+  overlay.classList.add('hidden');
+  cropBar.classList.add('hidden');
+  document.body.classList.remove('cropping');
+  setEnabled(true);
+}
+
+function updateShot() {
+  $('shot').src = state.canvas.toDataURL('image/png');
+  $('sizePill').textContent = `${state.canvas.width} × ${state.canvas.height} px`;
+}
+
+function applyCrop() {
+  if (!crop.active || !crop.rect || crop.rect.w < 6 || crop.rect.h < 6) return;
+  const { sx, sy } = scaleToNatural();
+  const r = crop.rect;
+  const cx = Math.max(0, Math.min(state.canvas.width - 1, Math.round(r.x * sx)));
+  const cy = Math.max(0, Math.min(state.canvas.height - 1, Math.round(r.y * sy)));
+  const cw = Math.max(1, Math.min(state.canvas.width - cx, Math.round(r.w * sx)));
+  const ch = Math.max(1, Math.min(state.canvas.height - cy, Math.round(r.h * sy)));
+  const out = document.createElement('canvas');
+  out.width = cw;
+  out.height = ch;
+  out.getContext('2d').drawImage(state.canvas, cx, cy, cw, ch, 0, 0, cw, ch);
+  state.canvas = out;
+  state.cropped = true;
+  $('cropNote').textContent = `Cropped to ${cw} × ${ch} px — copy, save and upload use the cropped image.`;
+  endCrop();
+  updateShot();
+  cropDoneBar.classList.remove('hidden');
+  toast(`Cropped to ${cw} × ${ch} px`);
+}
+
+function resetCrop() {
+  if (!state.originalCanvas) return;
+  state.canvas = state.originalCanvas;
+  state.cropped = false;
+  cropDoneBar.classList.add('hidden');
+  updateShot();
+  toast('Crop reset');
+}
+
+function evPos(e) {
+  const r = imgEl.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+overlay.addEventListener('pointerdown', (e) => {
+  if (!crop.active) return;
+  e.preventDefault();
+  try {
+    overlay.setPointerCapture(e.pointerId);
+  } catch {}
+  const p = evPos(e);
+  const handle = e.target && e.target.dataset ? e.target.dataset.h : null;
+  crop.startX = p.x;
+  crop.startY = p.y;
+  if (handle) {
+    crop.mode = 'resize:' + handle;
+    crop.orig = { ...crop.rect };
+  } else if (e.target === cropBox) {
+    crop.mode = 'move';
+    crop.orig = { ...crop.rect };
+  } else {
+    crop.mode = 'create';
+    crop.rect = clampRect({ x: p.x, y: p.y, w: 1, h: 1 });
+    cropBox.classList.remove('hidden');
+    paintCrop();
+  }
+});
+
+overlay.addEventListener('pointermove', (e) => {
+  if (!crop.active || !crop.mode) return;
+  const p = evPos(e);
+  const d = dispSize();
+  if (crop.mode === 'create') {
+    const x = Math.min(crop.startX, p.x);
+    const y = Math.min(crop.startY, p.y);
+    crop.rect = clampRect({ x, y, w: Math.abs(p.x - crop.startX), h: Math.abs(p.y - crop.startY) });
+  } else if (crop.mode === 'move') {
+    const dx = p.x - crop.startX;
+    const dy = p.y - crop.startY;
+    crop.rect = clampRect({
+      x: Math.min(Math.max(0, crop.orig.x + dx), d.w - crop.orig.w),
+      y: Math.min(Math.max(0, crop.orig.y + dy), d.h - crop.orig.h),
+      w: crop.orig.w,
+      h: crop.orig.h,
+    });
+  } else if (crop.mode.startsWith('resize:')) {
+    const h = crop.mode.slice(7);
+    let { x, y, w, h: rh } = crop.orig;
+    let x2 = x + w;
+    let y2 = y + rh;
+    if (h.includes('w')) x = Math.min(Math.max(0, x + (p.x - crop.startX)), x2 - 8);
+    if (h.includes('e')) x2 = Math.max(Math.min(d.w, x2 + (p.x - crop.startX)), x + 8);
+    if (h.includes('n')) y = Math.min(Math.max(0, y + (p.y - crop.startY)), y2 - 8);
+    if (h.includes('s')) y2 = Math.max(Math.min(d.h, y2 + (p.y - crop.startY)), y + 8);
+    crop.rect = clampRect({ x, y, w: x2 - x, h: y2 - y });
+  }
+  paintCrop();
+});
+
+const endCropPointer = () => {
+  crop.mode = null;
+};
+overlay.addEventListener('pointerup', endCropPointer);
+overlay.addEventListener('pointercancel', endCropPointer);
 
 // ---- Copy / Save -----------------------------------------------------------
 
@@ -220,6 +399,10 @@ async function onUploadClicked() {
 
 // ---- Wiring ----------------------------------------------------------------
 
+$('btnCrop').addEventListener('click', startCrop);
+$('btnCropCancel').addEventListener('click', endCrop);
+$('btnCropApply').addEventListener('click', applyCrop);
+$('btnCropReset').addEventListener('click', resetCrop);
 $('btnCopy').addEventListener('click', copyImage);
 $('btnSave').addEventListener('click', savePng);
 $('btnUpload').addEventListener('click', onUploadClicked);
@@ -249,7 +432,20 @@ $('btnErrRetry').addEventListener('click', async () => {
   else openKeyDialog({ onSaved: (newKey) => startUpload(newKey) });
 });
 document.addEventListener('keydown', (e) => {
+  if (crop.active) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      endCrop();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      applyCrop();
+    }
+    return;
+  }
   if (e.key === 'Escape' && !modal.classList.contains('hidden') && !state.uploading) hideModal();
+  else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey && modal.classList.contains('hidden')) {
+    startCrop();
+  }
 });
 
 init();

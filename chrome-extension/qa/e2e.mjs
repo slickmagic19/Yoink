@@ -177,7 +177,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.0.0', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.0', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -357,6 +357,58 @@ async function runTheme(qaExt, port, theme) {
     check(stored === VALID_KEY, `[${theme}] imgbb key stored in chrome.storage.local`);
 
     await resultPage.click('#btnDone');
+
+    // ---- Crop: drag a region over band 1, apply, verify, then reset ----
+    await resultPage.click('#btnCrop');
+    await resultPage.waitForSelector('#cropOverlay:not(.hidden)', { timeout: 5000 });
+    const shotBox = await resultPage.locator('#shot').boundingBox();
+    const cropX1 = shotBox.x + shotBox.width * 0.2;
+    const cropX2 = shotBox.x + shotBox.width * 0.7;
+    const cropY1 = shotBox.y + 80;
+    const cropY2 = shotBox.y + 230;
+    await resultPage.mouse.move(cropX1, cropY1);
+    await resultPage.mouse.down();
+    await resultPage.mouse.move(cropX2, cropY2, { steps: 8 });
+    await resultPage.mouse.up();
+    await resultPage.waitForTimeout(150);
+    const badge = await resultPage.textContent('#cropBadge');
+    await resultPage.screenshot({ path: path.join(OUT, `crop-${theme}.png`) });
+    check(/\d+ × \d+ px/.test(badge || ''), `[${theme}] crop badge shows the selection size`, badge);
+    check(await resultPage.isEnabled('#btnCropApply'), `[${theme}] Apply crop becomes enabled after the drag`);
+    const natSize = await resultPage.evaluate(async () => {
+      const i = document.getElementById('shot');
+      await i.decode();
+      return { w: i.naturalWidth, h: i.naturalHeight };
+    });
+    const wantCropW = Math.round((cropX2 - cropX1) * (natSize.w / shotBox.width));
+    const wantCropH = Math.round((cropY2 - cropY1) * (natSize.h / shotBox.height));
+    await resultPage.click('#btnCropApply');
+    await resultPage.waitForTimeout(300);
+    const cropped = await resultPage.evaluate(async () => {
+      const img = document.getElementById('shot');
+      await img.decode();
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const d = ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data;
+      return { w: img.naturalWidth, h: img.naturalHeight, mid: [d[0], d[1], d[2]], note: document.getElementById('cropNote').textContent };
+    });
+    check(Math.abs(cropped.w - wantCropW) <= 4 && Math.abs(cropped.h - wantCropH) <= 4, `[${theme}] crop applied at full resolution`,
+      `${cropped.w}×${cropped.h} (expected ≈${wantCropW}×${wantCropH})`);
+    check(Math.abs(cropped.mid[0] - BANDS[0].rgb[0]) + Math.abs(cropped.mid[1] - BANDS[0].rgb[1]) + Math.abs(cropped.mid[2] - BANDS[0].rgb[2]) < 30,
+      `[${theme}] cropped image shows the selected band`, `rgb(${cropped.mid.join(',')})`);
+    check(/Cropped to/.test(cropped.note || ''), `[${theme}] crop note reports the new size`, cropped.note);
+    await resultPage.screenshot({ path: path.join(OUT, `cropped-${theme}.png`) });
+    await resultPage.click('#btnCropReset');
+    await resultPage.waitForTimeout(300);
+    const restoredShot = await resultPage.evaluate(async () => {
+      const img = document.getElementById('shot');
+      await img.decode();
+      return { w: img.naturalWidth, h: img.naturalHeight };
+    });
+    check(restoredShot.w === natSize.w && restoredShot.h === natSize.h, `[${theme}] Reset crop restores the full screenshot`, `${restoredShot.w}×${restoredShot.h}`);
 
     // ---- Settings: the gear shows the saved key and can remove it ----
     await resultPage.click('#btnKey');

@@ -1,0 +1,74 @@
+mock server on http://127.0.0.1:62837
+PASS shipped manifest name/version — Yoink — Full Page Screenshot 1.1.0
+PASS shipped manifest is MV3
+PASS shipped permissions are minimal — ["activeTab","scripting","storage"]
+PASS shipped host permission limited to imgbb — ["https://api.imgbb.com/*"]
+PASS background service worker registered
+PASS popup page loads with no console errors
+PASS restricted page shows a friendly error — Chrome doesn’t let extensions capture this page. Open a normal website and try again.
+PASS [dark] extension loaded — id pkcloddibclccmlckfndoklganoblnjf
+PASS [dark] popup shows capture progress — Capturing 1 of 9
+PASS [dark] Cancel returns the popup to idle
+PASS [dark] Cancel restores the page scroll — scrollY=0
+PASS [dark] stitched image covers the full page — 500×2550 (page 1000×5100 CSS, viewport 1000×600 @dpr 1), pill "500 × 2550 px"
+PASS [dark] band 1 present at the right offset — got rgb(230,25,75) want rgb(230,25,75)
+PASS [dark] band 2 present at the right offset — got rgb(60,180,75) want rgb(60,180,75)
+PASS [dark] band 3 present at the right offset — got rgb(67,99,216) want rgb(67,99,216)
+PASS [dark] band 4 present at the right offset — got rgb(245,130,49) want rgb(245,130,49)
+PASS [dark] band 5 present at the right offset — got rgb(145,30,180) want rgb(145,30,180)
+PASS [dark] band 6 present at the right offset — got rgb(70,181,192) want rgb(70,181,192)
+PASS [dark] fixed header captured at the top — rgb(17,17,17)
+PASS [dark] fixed header does not repeat on lower tiles — rgb(230,25,75) at CSS y=616
+PASS [dark] source page scroll restored — scrollY=0
+PASS [dark] Copy image confirms — Image copied to clipboard
+PASS [dark] Save PNG downloads a file — Yoink_2026-12-30_18-47-36.png, 40701 bytes
+PASS [dark] key dialog validates a short key — That key looks too short — imgbb keys are 32 characters.
+PASS [dark] compressing stage reports sizes — Encoding PNG…
+PASS [dark] uploading stage reports progress — 100% · 55 KB of 55 KB
+PASS [dark] uploaded link shown — https://i.ibb.co/qa1234/yoink-fullpage.png
+PASS [dark] mock imgbb received the key + PNG image — key len 32, 40701 bytes, png=true
+PASS [dark] upload link copied to clipboard — The link is on your clipboard.
+PASS [dark] imgbb key stored in chrome.storage.local
+PASS [dark] crop badge shows the selection size — 250 × 74 px
+PASS [dark] Apply crop becomes enabled after the drag
+PASS [dark] crop applied at full resolution — 250×74 (expected ≈250×74)
+PASS [dark] cropped image shows the selected band — rgb(230,25,75)
+PASS [dark] crop note reports the new size — Cropped to 250 × 74 px — copy, save and upload use the cropped image.
+PASS [dark] Reset crop restores the full screenshot — 500×2550
+PASS [dark] settings dialog prefills key with Remove — remove visible=true
+PASS [dark] Remove key clears chrome.storage.local
+PASS [dark] invalid key reopens dialog with an error — imgbb rejected that key. Check it and try again.
+PASS [light] extension loaded — id pkcloddibclccmlckfndoklganoblnjf
+PASS [light] popup shows capture progress — Capturing 1 of 9
+PASS [light] Cancel returns the popup to idle
+PASS [light] Cancel restores the page scroll — scrollY=0
+PASS [light] stitched image covers the full page — 657×3351 (page 1000×5100 CSS, viewport 1000×600 @dpr 1), pill "657 × 3351 px"
+PASS [light] band 1 present at the right offset — got rgb(230,25,75) want rgb(230,25,75)
+PASS [light] band 2 present at the right offset — got rgb(60,180,75) want rgb(60,180,75)
+PASS [light] band 3 present at the right offset — got rgb(67,99,216) want rgb(67,99,216)
+PASS [light] band 4 present at the right offset — got rgb(245,130,49) want rgb(245,130,49)
+PASS [light] band 5 present at the right offset — got rgb(145,30,180) want rgb(145,30,180)
+PASS [light] band 6 present at the right offset — got rgb(70,181,192) want rgb(70,181,192)
+PASS [light] fixed header captured at the top — rgb(17,17,17)
+PASS [light] fixed header does not repeat on lower tiles — rgb(230,25,75) at CSS y=616
+PASS [light] source page scroll restored — scrollY=0
+PASS [light] Copy image confirms — Image copied to clipboard
+PASS [light] Save PNG downloads a file — Yoink_2026-12-30_18-47-56.png, 62226 bytes
+PASS [light] key dialog validates a short key — That key looks too short — imgbb keys are 32 characters.
+PASS [light] compressing stage reports sizes — Encoding PNG…
+PASS [light] uploading stage reports progress — 100% · 84 KB of 84 KB
+PASS [light] uploaded link shown — https://i.ibb.co/qa1234/yoink-fullpage.png
+PASS [light] mock imgbb received the key + PNG image — key len 32, 62226 bytes, png=true
+PASS [light] upload link copied to clipboard — The link is on your clipboard.
+PASS [light] imgbb key stored in chrome.storage.local
+PASS [light] crop badge shows the selection size — 329 × 97 px
+PASS [light] Apply crop becomes enabled after the drag
+PASS [light] crop applied at full resolution — 329×97 (expected ≈328×97)
+PASS [light] cropped image shows the selected band — rgb(230,25,75)
+PASS [light] crop note reports the new size — Cropped to 329 × 97 px — copy, save and upload use the cropped image.
+PASS [light] Reset crop restores the full screenshot — 657×3351
+PASS [light] settings dialog prefills key with Remove — remove visible=true
+PASS [light] Remove key clears chrome.storage.local
+PASS [light] invalid key reopens dialog with an error — imgbb rejected that key. Check it and try again.
+
+E2E PASS

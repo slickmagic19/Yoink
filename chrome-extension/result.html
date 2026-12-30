@@ -31,6 +31,54 @@
     .center-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 50vh; color: var(--text-secondary); text-align: center; }
     #modalSuccess .input-wrap { margin-top: 12px; }
     .success-badge { display: inline-flex; align-items: center; gap: 6px; color: var(--success-text); font-weight: 600; font-size: 13px; }
+
+    /* ---- Crop mode ------------------------------------------------------ */
+    .crop-stage { position: relative; }
+    .crop-overlay { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: crosshair; }
+    .crop-box {
+      position: absolute; box-sizing: border-box;
+      border: 1.5px solid var(--accent);
+      box-shadow: 0 0 0 9999px rgba(5, 15, 25, 0.58);
+      cursor: move;
+    }
+    .crop-box::before {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background-image: linear-gradient(to right, transparent calc(33.33% - 0.5px), rgba(255, 255, 255, 0.55) calc(33.33% - 0.5px), rgba(255, 255, 255, 0.55) calc(33.33% + 0.5px), transparent calc(33.33% + 0.5px)),
+        linear-gradient(to right, transparent calc(66.66% - 0.5px), rgba(255, 255, 255, 0.55) calc(66.66% - 0.5px), rgba(255, 255, 255, 0.55) calc(66.66% + 0.5px), transparent calc(66.66% + 0.5px)),
+        linear-gradient(to bottom, transparent calc(33.33% - 0.5px), rgba(255, 255, 255, 0.55) calc(33.33% - 0.5px), rgba(255, 255, 255, 0.55) calc(33.33% + 0.5px), transparent calc(33.33% + 0.5px)),
+        linear-gradient(to bottom, transparent calc(66.66% - 0.5px), rgba(255, 255, 255, 0.55) calc(66.66% - 0.5px), rgba(255, 255, 255, 0.55) calc(66.66% + 0.5px), transparent calc(66.66% + 0.5px));
+    }
+    .crop-handle {
+      position: absolute; width: 12px; height: 12px; background: #fff; border: 2px solid var(--accent);
+      border-radius: 3px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    .crop-handle[data-h="nw"] { left: -7px; top: -7px; cursor: nwse-resize; }
+    .crop-handle[data-h="n"]  { left: 50%; top: -7px; margin-left: -6px; cursor: ns-resize; }
+    .crop-handle[data-h="ne"] { right: -7px; top: -7px; cursor: nesw-resize; }
+    .crop-handle[data-h="e"]  { right: -7px; top: 50%; margin-top: -6px; cursor: ew-resize; }
+    .crop-handle[data-h="se"] { right: -7px; bottom: -7px; cursor: nwse-resize; }
+    .crop-handle[data-h="s"]  { left: 50%; bottom: -7px; margin-left: -6px; cursor: ns-resize; }
+    .crop-handle[data-h="sw"] { left: -7px; bottom: -7px; cursor: nesw-resize; }
+    .crop-handle[data-h="w"]  { left: -7px; top: 50%; margin-top: -6px; cursor: ew-resize; }
+    .crop-badge {
+      position: absolute; left: -1.5px; top: -26px; height: 22px; display: inline-flex; align-items: center;
+      padding: 0 8px; border-radius: var(--radius-inner); background: rgba(10, 19, 23, 0.9); color: #fff;
+      font-size: 11px; font-weight: 600; white-space: nowrap; pointer-events: none;
+    }
+    .crop-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+    }
+    .crop-bar .right { display: flex; gap: 8px; }
+    /* While cropping a tall screenshot the Apply/Cancel bar stays in view. */
+    body.cropping .toast { bottom: 86px; }
+    #cropBar {
+      position: sticky; bottom: 14px; z-index: 30;
+      padding: 8px 12px; border-top: none;
+      background: var(--surface); border: 1px solid var(--border-emphasized);
+      border-radius: var(--radius-element); box-shadow: var(--shadow-med);
+      margin-top: 12px;
+    }
   </style>
 </head>
 <body>
@@ -52,6 +100,10 @@
     </div>
     <span class="grow"></span>
     <div class="toolbar">
+      <button id="btnCrop" class="btn btn-secondary" disabled title="Crop the screenshot (C)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v16h16M2 6h16v16" /></svg>
+        Crop
+      </button>
       <button id="btnCopy" class="btn btn-secondary" disabled title="Copy the image to the clipboard">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>
         Copy image
@@ -86,7 +138,33 @@
       <div class="small">Screenshots stay in memory only long enough to open this tab. Capture the page again.</div>
     </div>
     <div id="previewWrap" class="preview card hidden">
-      <img id="shot" alt="Full-page screenshot" />
+      <div id="cropStage" class="crop-stage">
+        <img id="shot" alt="Full-page screenshot" draggable="false" />
+        <div id="cropOverlay" class="crop-overlay hidden">
+          <div id="cropBox" class="crop-box">
+            <span class="crop-badge" id="cropBadge">0 × 0 px</span>
+            <span class="crop-handle" data-h="nw"></span>
+            <span class="crop-handle" data-h="n"></span>
+            <span class="crop-handle" data-h="ne"></span>
+            <span class="crop-handle" data-h="e"></span>
+            <span class="crop-handle" data-h="se"></span>
+            <span class="crop-handle" data-h="s"></span>
+            <span class="crop-handle" data-h="sw"></span>
+            <span class="crop-handle" data-h="w"></span>
+          </div>
+        </div>
+      </div>
+      <div id="cropBar" class="crop-bar hidden">
+        <span class="small muted">Drag to choose the area to keep · drag the handles to resize · Enter applies · Esc cancels</span>
+        <div class="right">
+          <button id="btnCropCancel" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="btnCropApply" class="btn btn-primary" type="button" disabled>Apply crop</button>
+        </div>
+      </div>
+      <div id="cropDoneBar" class="crop-bar hidden">
+        <span class="small muted" id="cropNote"></span>
+        <button id="btnCropReset" class="btn btn-ghost" type="button">Reset crop</button>
+      </div>
     </div>
   </main>
 

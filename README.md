@@ -144,20 +144,23 @@ Where things live on disk:
 | Saves | wherever you pick in the Save dialog |
 | QA renders | `qa/renders/`, selftest artifacts in `qa/selftest/` |
 
-## Chrome extension — full-page screenshot (v1.0.0)
+## Chrome extension — full-page screenshot (v1.1.0)
 
 `chrome-extension/` is a companion Manifest V3 extension for Chrome / Edge (the basic form of a
 full-page screenshot tool, same Astryx look as the desktop app). Click the toolbar icon, press
 **Capture full page**, and Yoink scrolls the page tile by tile, stitches one image, and opens a
 result tab where you can **Copy image**, **Save PNG**, or **Upload to imgbb** (the link is copied
 to your clipboard). **Capture visible area** skips the stitching for just the current viewport.
+On the result page, **Crop** lets you drag the area to keep, adjust it with the eight handles, then
+**Apply crop** (Enter) or **Esc** to cancel — Copy, Save and Upload use the cropped image and
+**Reset crop** restores the full screenshot.
 
 **Install (unpacked, no build step)**
 
 1. Open `chrome://extensions` and switch on **Developer mode**.
 2. Click **Load unpacked** and pick the `chrome-extension/` folder in this repo.
 3. Pin **Yoink — Full Page Screenshot** to the toolbar.
-   (Or download `Yoink-FullPage-Chrome-v1.0.0.zip` from the `extension-v1.0.0` GitHub release,
+   (Or download `Yoink-FullPage-Chrome-v1.1.0.zip` from the `extension-v1.1.0` GitHub release,
    unzip it, and load the unzipped folder the same way.)
 
 **Uploading to imgbb**
