@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Yoink — Screenshot</title>
+  <link rel="stylesheet" href="theme.css" />
+  <style>
+    body { min-height: 100vh; display: flex; flex-direction: column; }
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding: 12px 20px; background: var(--surface);
+      border-bottom: 1px solid var(--border-emphasized);
+    }
+    .logo { width: 32px; height: 32px; border-radius: var(--radius-element); background: var(--accent); display: flex; align-items: center; justify-content: center; flex: none; }
+    .logo svg { width: 18px; height: 18px; color: #fff; }
+    .brand { font-size: 17px; font-weight: 700; line-height: 1.2; }
+    .meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; height: 24px; padding: 0 10px;
+      border-radius: var(--radius-full); background: var(--muted); border: 1px solid var(--border);
+      font-size: 12px; font-weight: 600; color: var(--text-secondary);
+    }
+    .grow { flex: 1; }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .toolbar svg { width: 16px; height: 16px; }
+    main { flex: 1; padding: 20px; display: flex; justify-content: center; }
+    .preview { max-width: 1040px; width: 100%; padding: 12px; background: var(--surface); }
+    .preview img { display: block; width: 100%; height: auto; border-radius: var(--radius-inner); border: 1px solid var(--border); background: #fff; }
+    .center-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 50vh; color: var(--text-secondary); text-align: center; }
+    #modalSuccess .input-wrap { margin-top: 12px; }
+    .success-badge { display: inline-flex; align-items: center; gap: 6px; color: var(--success-text); font-weight: 600; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" />
+        <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+      </svg>
+    </div>
+    <div>
+      <div class="brand">Yoink</div>
+      <div class="small muted" id="sourceLine">Screenshot</div>
+    </div>
+    <div class="meta">
+      <span class="pill" id="sizePill">…</span>
+      <span class="pill" id="modePill">Full page</span>
+      <span class="pill hidden" id="scalePill"></span>
+    </div>
+    <span class="grow"></span>
+    <div class="toolbar">
+      <button id="btnCopy" class="btn btn-secondary" disabled title="Copy the image to the clipboard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>
+        Copy image
+      </button>
+      <button id="btnSave" class="btn btn-secondary" disabled title="Save as PNG">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 11l5 5 5-5M5 21h14" /></svg>
+        Save PNG
+      </button>
+      <button id="btnUpload" class="btn btn-primary" disabled title="Upload to imgbb and copy the link">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" /></svg>
+        Upload to imgbb
+      </button>
+      <button id="btnKey" class="icon-btn" title="imgbb API key" aria-label="imgbb API key">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9c.26.5.74.9 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z" />
+        </svg>
+      </button>
+      <button id="btnClose" class="icon-btn" title="Close this tab and go back" aria-label="Close this tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <div id="loading" class="center-state">
+      <span class="spinner"></span>
+      <div>Loading your screenshot…</div>
+    </div>
+    <div id="expired" class="center-state hidden">
+      <div style="font-size: 17px; font-weight: 700; color: var(--text-primary)">This capture has expired</div>
+      <div class="small">Screenshots stay in memory only long enough to open this tab. Capture the page again.</div>
+    </div>
+    <div id="previewWrap" class="preview card hidden">
+      <img id="shot" alt="Full-page screenshot" />
+    </div>
+  </main>
+
+  <div id="modal" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div id="modalProgress">
+        <h2 id="modalTitle">Uploading to imgbb</h2>
+        <p id="modalSub">Preparing the image…</p>
+        <div class="progress" style="margin-top: 14px"><div id="modalBar" class="progress-fill"></div></div>
+        <div id="modalDetail" class="small muted" style="margin-top: 8px">&nbsp;</div>
+        <div class="modal-actions">
+          <span></span>
+          <div class="right"><button id="modalCancel" class="btn btn-secondary" type="button">Cancel</button></div>
+        </div>
+      </div>
+
+      <div id="modalSuccess" class="hidden">
+        <h2>Uploaded to imgbb</h2>
+        <p>The link is on your clipboard.</p>
+        <div class="input-wrap"><input id="resultUrl" class="input" readonly aria-label="Uploaded link" /></div>
+        <div class="modal-actions">
+          <button id="btnOpenLink" class="link" type="button">Open link</button>
+          <div class="right">
+            <button id="btnCopyAgain" class="btn btn-secondary" type="button">Copy link</button>
+            <button id="btnDone" class="btn btn-primary" type="button">Done</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="modalError" class="hidden">
+        <h2>Upload failed</h2>
+        <p id="modalErrorText"></p>
+        <div class="modal-actions">
+          <span></span>
+          <div class="right">
+            <button id="btnErrClose" class="btn btn-secondary" type="button">Close</button>
+            <button id="btnErrRetry" class="btn btn-primary" type="button">Try again</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="result.js"></script>
+</body>
+</html>

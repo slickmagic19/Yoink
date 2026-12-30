@@ -328,6 +328,16 @@ mod tests {
     }
 
     #[test]
+    fn non_semver_release_tags_never_break_the_update_check() {
+        // Sibling releases (e.g. the Chrome extension) use their own tag scheme and
+        // must fail cleanly instead of being read as a desktop version.
+        assert!(parse_release(r#"{"tag_name":"extension-v1.0.0","body":"","assets":[]}"#).is_err());
+        assert!(!is_newer("extension-v1.0.0", CURRENT_VERSION));
+        assert!(!is_newer("latest", CURRENT_VERSION));
+        assert!(!is_newer("", CURRENT_VERSION));
+    }
+
+    #[test]
     fn release_json_without_exe_has_no_download() {
         let r = parse_release(r#"{"tag_name":"v1.2.0","body":"","assets":[]}"#).unwrap();
         assert!(r.download_url.is_none());

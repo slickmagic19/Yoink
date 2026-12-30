@@ -144,6 +144,52 @@ Where things live on disk:
 | Saves | wherever you pick in the Save dialog |
 | QA renders | `qa/renders/`, selftest artifacts in `qa/selftest/` |
 
+## Chrome extension — full-page screenshot (v1.0.0)
+
+`chrome-extension/` is a companion Manifest V3 extension for Chrome / Edge (the basic form of a
+full-page screenshot tool, same Astryx look as the desktop app). Click the toolbar icon, press
+**Capture full page**, and Yoink scrolls the page tile by tile, stitches one image, and opens a
+result tab where you can **Copy image**, **Save PNG**, or **Upload to imgbb** (the link is copied
+to your clipboard). **Capture visible area** skips the stitching for just the current viewport.
+
+**Install (unpacked, no build step)**
+
+1. Open `chrome://extensions` and switch on **Developer mode**.
+2. Click **Load unpacked** and pick the `chrome-extension/` folder in this repo.
+3. Pin **Yoink — Full Page Screenshot** to the toolbar.
+   (Or download `Yoink-FullPage-Chrome-v1.0.0.zip` from the `extension-v1.0.0` GitHub release,
+   unzip it, and load the unzipped folder the same way.)
+
+**Uploading to imgbb**
+
+The first upload opens a **Connect imgbb** dialog; paste your API key from
+<https://api.imgbb.com/>. The key is stored only in `chrome.storage.local` in your own Chrome
+profile (it never leaves the browser except as the `key` field of your own request to imgbb). The
+gear icon in the popup or the result page lets you replace or remove it. Before uploading, the
+screenshot is compressed so it stays under imgbb's 32 MB limit (PNG while it fits, then a JPEG
+quality ladder 93 → 45, then progressive downscaling).
+
+**Permissions**
+
+- `activeTab` — read the page you clicked on only, when you click the toolbar icon.
+- `scripting` — inject the measuring / scrolling helper into that tab.
+- `storage` — remember your imgbb key (and nothing else).
+- Host permission `https://api.imgbb.com/*` — the only network destination.
+
+Restricted pages (`chrome://`, the Chrome Web Store, the PDF viewer) can't be scripted; the popup
+shows a friendly inline message instead.
+
+**Extension QA**
+
+```bash
+cd chrome-extension/qa && npm install   # playwright-core only
+node e2e.mjs                            # real Chromium, both themes, mock imgbb
+```
+
+The e2e loads the extension, captures a 1000×5100 test page, checks every band's colour at the
+right offset, exercises Cancel, Copy, Save, the key dialog, Compressing / Uploading / success and
+invalid-key / Remove-key flows, and writes screenshots to `chrome-extension/qa/renders/`.
+
 ## Project layout
 
 | File | Responsibility |
@@ -184,6 +230,10 @@ reopens in the new version without any manual steps.
 
 `v1.0.0` — the Windows x64 build ships directly as `yoink.exe` on the GitHub Releases page. No
 installer or code signing yet; download and run `yoink.exe`.
+
+The Chrome extension is released separately as the prerelease `extension-v1.0.0` (asset
+`Yoink-FullPage-Chrome-v1.0.0.zip`) so the desktop app's `releases/latest` update check keeps
+pointing at the desktop build.
 
 ## Known limits
 
