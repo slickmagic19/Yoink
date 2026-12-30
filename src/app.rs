@@ -3721,8 +3721,8 @@ fn strip_overlay_resize_frame(origin: (i32, i32), size: (i32, i32)) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW,
-        SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        GetClientRect, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos,
+        GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
         SWP_NOSIZE, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
         WS_SYSMENU, WS_THICKFRAME,
     };
@@ -3790,6 +3790,19 @@ fn strip_overlay_resize_frame(origin: (i32, i32), size: (i32, i32)) -> bool {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        // The Windows taskbar (Shell_TrayWnd) is topmost as well and sits above a
+        // merely topmost window in the z-order, so the bottom of the screen fell
+        // behind it and could not be selected. Put the overlay at the top of the
+        // topmost band so it covers the taskbar too.
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         true
     }
 }

@@ -14,6 +14,8 @@ public class WC {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
   public static List<IntPtr> ForPid(uint target) {
@@ -59,6 +61,14 @@ else {
     }
   }
   $bmp.Dispose()
+
+  # The overlay must sit above the taskbar (Shell_TrayWnd is topmost too), so a
+  # point over the taskbar must resolve to the overlay window, not the shell.
+  foreach ($pt in @(@(640, 795), @(60, 790), @(1200, 780))) {
+    $q = New-Object WC+POINT; $q.X = $pt[0]; $q.Y = $pt[1]
+    $hit = [WC]::GetAncestor([WC]::WindowFromPoint($q), 2)
+    if ($hit -ne $overlay) { "COVER_FAIL ($($pt[0]),$($pt[1])) resolves to hwnd $hit, not the overlay (taskbar is on top)"; $fail++ }
+  }
 }
 
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
