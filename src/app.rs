@@ -258,6 +258,8 @@ pub struct YoinkApp {
     /// position have gone through winit (showing it in the same pass made the
     /// window appear at its tiny idle size for a frame or two).
     pending_show: bool,
+    /// `--update-dialog`: open the update check window on the first pass.
+    open_update_on_start: bool,
     /// Registry-backed state of "Launch Yoink when Windows starts".
     startup_on: bool,
     startup_error: Option<String>,
@@ -274,7 +276,12 @@ pub struct YoinkApp {
 }
 
 impl YoinkApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, auto_capture: bool, qa: Option<QaRuntime>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        auto_capture: bool,
+        qa: Option<QaRuntime>,
+        open_update_dialog: bool,
+    ) -> Self {
         let ctx = &cc.egui_ctx;
         theme::apply(ctx);
         if let Ok(exe) = std::env::current_exe() {
@@ -341,6 +348,7 @@ impl YoinkApp {
             qa_cursor: None,
             idle_hidden: false,
             pending_show: false,
+            open_update_on_start: open_update_dialog,
             startup_on: false,
             startup_error: None,
             recording_hotkey: false,
@@ -478,6 +486,30 @@ impl YoinkApp {
         self.recording_hotkey = false;
         self.hotkey_error = None;
         self.startup_error = None;
+    }
+
+    /// Shows one of the app's own dialogs (Settings, update check) in a normal
+    /// window. They used to open inside the capture overlay, which meant a
+    /// screenshot was taken and the screen covered just to check for updates.
+    fn open_dialog_window(&mut self, ctx: &Context, size: Vec2) {
+        if self.capture.is_some() {
+            return;
+        }
+        self.idle_hidden = false;
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(320.0, 140.0)));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Hides the window again after a dialog closes without a capture behind it.
+    fn hide_dialog_window(&mut self, ctx: &Context) {
+        if self.capture.is_none() && !self.update_dialog && !self.settings_open && self.notice.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.idle_hidden = true;
+        }
     }
 
     fn set_notice(&mut self, ctx: &Context, msg: String) {
@@ -2631,6 +2663,7 @@ impl YoinkApp {
                     }
                     if !matches!(self.update, UpdateUi::Restarting) {
                         self.update_dialog = false;
+                        self.hide_dialog_window(ctx);
                     }
                 }
                 Action::CancelUpdate => {
@@ -2740,16 +2773,12 @@ impl YoinkApp {
             match action.as_str() {
                 MENU_CAPTURE => capture = true,
                 MENU_SETTINGS => {
-                    if self.capture.is_none() {
-                        self.start_capture(ctx);
-                    }
-                    if self.capture.is_some() {
-                        self.refresh_startup_state();
-                        self.settings_open = true;
-                        self.palette_open = false;
-                        self.hotkey_error = None;
-                        self.recording_hotkey = false;
-                    }
+                    self.refresh_startup_state();
+                    self.settings_open = true;
+                    self.palette_open = false;
+                    self.hotkey_error = None;
+                    self.recording_hotkey = false;
+                    self.open_dialog_window(ctx, Vec2::new(600.0, 640.0));
                 }
                 MENU_FORGET_KEY => {
                     self.api_key = None;
@@ -2757,17 +2786,13 @@ impl YoinkApp {
                     let _ = secrets::delete();
                 }
                 MENU_UPDATE => {
-                    if self.capture.is_none() {
-                        self.start_capture(ctx);
-                    }
-                    if self.capture.is_some() {
-                        self.refresh_startup_state();
-                        self.settings_open = false;
-                        self.palette_open = false;
-                        self.update_dialog = true;
-                        if matches!(self.update, UpdateUi::Idle | UpdateUi::Error(_)) {
-                            self.start_update_check(ctx, true);
-                        }
+                    self.refresh_startup_state();
+                    self.settings_open = false;
+                    self.palette_open = false;
+                    self.update_dialog = true;
+                    self.open_dialog_window(ctx, Vec2::new(520.0, 340.0));
+                    if matches!(self.update, UpdateUi::Idle | UpdateUi::Error(_)) {
+                        self.start_update_check(ctx, true);
                     }
                 }
                 MENU_QUIT => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -4113,6 +4138,11 @@ impl eframe::App for YoinkApp {
     /// events, upload progress and timers keep working from the tray).
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_hooks(ctx);
+        if std::mem::take(&mut self.open_update_on_start) {
+            self.update_dialog = true;
+            self.open_dialog_window(ctx, Vec2::new(520.0, 340.0));
+            self.start_update_check(ctx, true);
+        }
         if self.pending_show {
             if let Some(cap) = &self.capture {
                 let bounds = (cap.origin, (cap.width() as i32, cap.height() as i32));
@@ -4180,7 +4210,7 @@ impl eframe::App for YoinkApp {
         self.drive_qa(ctx);
 
         if self.capture.is_none() {
-            if self.notice.is_none() && !self.idle_hidden {
+            if self.notice.is_none() && !self.update_dialog && !self.settings_open && !self.idle_hidden {
                 // eframe shows the window while creating the viewport; hide it again
                 // so a tray launch leaves nothing on screen.
                 self.idle_hidden = true;
@@ -4205,6 +4235,25 @@ impl eframe::App for YoinkApp {
             self.paint_chrome(&ctx, &geo, screen);
         } else if self.notice.is_some() {
             self.paint_notice(ui, &ctx);
+            ctx.set_cursor_icon(CursorIcon::Default);
+        } else if self.update_dialog || self.settings_open {
+            // Own dialog window: no capture, no overlay — just the dialog.
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if let Some(c) = self.update_cancel.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                self.update_dialog = false;
+                self.settings_open = false;
+                self.hide_dialog_window(&ctx);
+            }
+            let mut actions = Vec::new();
+            if self.update_dialog {
+                self.paint_update_dialog(&ctx, &mut actions);
+            }
+            if self.settings_open {
+                self.paint_settings_dialog(&ctx, &mut actions);
+            }
+            self.apply_actions(&ctx, actions);
             ctx.set_cursor_icon(CursorIcon::Default);
         } else {
             self.cursor = CursorIcon::Default;

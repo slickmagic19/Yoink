@@ -97,6 +97,9 @@ fn main() -> eframe::Result<()> {
     }
 
     let auto_capture = args.iter().any(|a| a == "--capture" || a == "-c");
+    // Opens the update check dialog on its own window (the tray menu path) so
+    // the dialog-only launch can be checked without clicking the tray.
+    let open_update_dialog = args.iter().any(|a| a == "--update-dialog");
     let qa = qa::QaRuntime::from_env();
 
     if qa.is_none() && !acquire_single_instance() {
@@ -128,6 +131,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Yoink",
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::YoinkApp::new(cc, auto_capture, qa)))),
+        Box::new(move |cc| Ok(Box::new(app::YoinkApp::new(cc, auto_capture, qa, open_update_dialog)))),
     )
 }
