@@ -95,9 +95,10 @@ function downscale(canvas, scale) {
 
 /**
  * Compresses the stitched screenshot for the web: PNG while it is small, then
- * the highest JPEG quality that fits the 2 MB web target (92 → 86 → 80 → 72 →
- * 64 → 56 → 48), downscaling only if full resolution cannot meet it. Never
- * produces a payload above the 5 MB hard ceiling.
+ * WebP (Chrome's own encoder — about half the size of JPEG at the same visual
+ * quality), then JPEG as the universal fallback. Qualities walk 0.92 → 0.48 at
+ * full resolution and only downscale when the 2 MB web target cannot be met.
+ * Never produces a payload above the 5 MB hard ceiling.
  */
 export async function prepareForUpload(canvas, { onStage = () => {}, isCancelled = () => false } = {}) {
   const fail = () => {
@@ -105,7 +106,10 @@ export async function prepareForUpload(canvas, { onStage = () => {}, isCancelled
     e.cancelled = true;
     return e;
   };
-  const LADDER = [0.92, 0.86, 0.8, 0.72, 0.64, 0.56, 0.48];
+  const CODECS = [
+    { type: 'image/webp', mime: 'image/webp', qualities: [0.92, 0.82, 0.7, 0.58] },
+    { type: 'image/jpeg', mime: 'image/jpeg', qualities: [0.9, 0.8, 0.7, 0.58, 0.48] },
+  ];
 
   onStage({ stage: 'compressing', detail: 'Encoding PNG…' });
   const png = await canvasToBlob(canvas, 'image/png');
@@ -121,28 +125,32 @@ export async function prepareForUpload(canvas, { onStage = () => {}, isCancelled
   for (;;) {
     if (isCancelled()) throw fail();
     const target = scale < 0.999 ? downscale(canvas, scale) : canvas;
-    for (const q of LADDER) {
-      if (isCancelled()) throw fail();
-      const blob = await canvasToBlob(target, 'image/jpeg', q);
-      onStage({
-        stage: 'compressing',
-        detail:
-          (scale < 0.999
-            ? `JPEG q${Math.round(q * 100)} · ${target.width}×${target.height} · ${formatBytes(blob.size)}`
-            : `JPEG q${Math.round(q * 100)} · ${formatBytes(blob.size)}`),
-      });
-      if (blob.size <= WEB_TARGET_BYTES) {
-        return { blob, mime: 'image/jpeg', width: target.width, height: target.height, original, quality: q };
-      }
-      if (!bestUnderHard && blob.size <= WEB_HARD_LIMIT_BYTES) {
-        bestUnderHard = {
-          blob,
-          mime: 'image/jpeg',
-          width: target.width,
-          height: target.height,
-          original,
-          quality: q,
-        };
+    for (const codec of CODECS) {
+      for (const q of codec.qualities) {
+        if (isCancelled()) throw fail();
+        const blob = await canvasToBlob(target, codec.type, q);
+        // Browsers that cannot encode a type hand back a PNG; skip those.
+        if (blob.type !== codec.type) break;
+        onStage({
+          stage: 'compressing',
+          detail:
+            (scale < 0.999
+              ? `${codec.mime === 'image/webp' ? 'WebP' : 'JPEG'} q${Math.round(q * 100)} · ${target.width}×${target.height} · ${formatBytes(blob.size)}`
+              : `${codec.mime === 'image/webp' ? 'WebP' : 'JPEG'} q${Math.round(q * 100)} · ${formatBytes(blob.size)}`),
+        });
+        if (blob.size <= WEB_TARGET_BYTES) {
+          return { blob, mime: codec.mime, width: target.width, height: target.height, original, quality: q };
+        }
+        if (!bestUnderHard && blob.size <= WEB_HARD_LIMIT_BYTES) {
+          bestUnderHard = {
+            blob,
+            mime: codec.mime,
+            width: target.width,
+            height: target.height,
+            original,
+            quality: q,
+          };
+        }
       }
     }
     if (scale <= 0.3) break;

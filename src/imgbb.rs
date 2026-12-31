@@ -68,18 +68,43 @@ pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Lossless WebP: identical pixels to the PNG source, usually a third of the
+/// size for screenshots.
+pub fn encode_webp_lossless(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut buf);
+    enc.write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
+        .map_err(|e| format!("WebP encode failed: {e}"))?;
+    Ok(buf)
+}
+
+/// AVIF: far smaller than JPEG at the same visual quality, which is what keeps
+/// full-page screenshots small enough to load quickly from a link.
+pub fn encode_avif(img: &RgbaImage, quality: u8, speed: u8) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    let enc = image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut buf, speed, quality);
+    enc.write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
+        .map_err(|e| format!("AVIF encode failed: {e}"))?;
+    Ok(buf)
+}
+
 /// Compression was cancelled by the user.
 pub const CANCELLED: &str = "cancelled";
 
-/// Compress an image for the web.
+/// Compress an image for the web, lossless wherever it can be.
 ///
-/// 1. Small screenshots stay lossless PNG (at or under 1 MB).
-/// 2. Anything larger walks the JPEG quality ladder (92 → 86 → 80 → 72 → 64 → 56 → 48)
-///    at full resolution and stops at the first quality that fits the web target
-///    (2 MB).
-/// 3. If even q48 is too big, the image is downscaled (×0.82) and the ladder is
-///    re-run, until the payload fits. Nothing is ever uploaded above the hard
-///    5 MB ceiling (or `limit`, whichever is smaller).
+/// 1. PNGs at or under 1 MB stay as they are (lossless, instant to load).
+/// 2. Otherwise lossless WebP is tried first: same pixels as the PNG, usually a
+///    third of the size. If it fits the 2 MB web target, that is the answer.
+/// 3. Next AVIF (q80 → 68 → 56 → 44, full resolution): a fraction of the JPEG
+///    size at the same visual quality, so almost every screenshot lands far
+///    under the target.
+/// 4. If AVIF cannot meet the target at full resolution the image is downscaled
+///    (×0.82) and retried, and the JPEG ladder stays as the safety net.
+///
+/// Nothing is ever uploaded above the hard 5 MB ceiling (or `limit`).
 pub fn prepare_image(img: &RgbaImage, limit: usize) -> Result<PreparedImage, String> {
     static NEVER: AtomicBool = AtomicBool::new(false);
     prepare_image_with(img, limit, &NEVER)
@@ -87,7 +112,9 @@ pub fn prepare_image(img: &RgbaImage, limit: usize) -> Result<PreparedImage, Str
 
 /// Same as [`prepare_image`], but polls `cancel` between ladder steps.
 pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) -> Result<PreparedImage, String> {
-    const LADDER: [u8; 7] = [92, 86, 80, 72, 64, 56, 48];
+    const JPEG_LADDER: [u8; 5] = [90, 80, 70, 58, 48];
+    const AVIF_QUALITY: u8 = 80;
+    const AVIF_SPEED: u8 = 10;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return Err("The image is empty".to_owned());
@@ -116,8 +143,41 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
         mb(goal),
         mb(hard)
     )];
-    let mut scale: f32 = 1.0;
+
+    // Lossless pass: WebP keeps every pixel and is much smaller than PNG.
     let mut fallback: Option<PreparedImage> = None;
+    let webp_opt = encode_webp_lossless(img).ok().filter(|w| w.len() < original_bytes);
+    if let Some(webp) = webp_opt {
+        if webp.len() <= goal {
+            notes.push(format!("lossless WebP {} MB", mb(webp.len())));
+            return Ok(PreparedImage {
+                bytes: webp,
+                mime: "image/webp",
+                ext: "webp",
+                width: w,
+                height: h,
+                original_bytes,
+                notes,
+                quality: None,
+            });
+        }
+        if webp.len() <= hard {
+            let mut fb_notes = notes.clone();
+            fb_notes.push(format!("lossless WebP {} MB", mb(webp.len())));
+            fallback = Some(PreparedImage {
+                bytes: webp,
+                mime: "image/webp",
+                ext: "webp",
+                width: w,
+                height: h,
+                original_bytes,
+                notes: fb_notes,
+                quality: None,
+            });
+        }
+    }
+
+    let mut scale: f32 = 1.0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_owned());
@@ -130,7 +190,47 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
             img.clone()
         };
         let (cw, ch) = candidate.dimensions();
-        for quality in LADDER {
+
+        // AVIF, full resolution only, one shot at high quality: the same visual
+        // quality for a fraction of the JPEG bytes. AV1 encoding is expensive,
+        // so it is only tried at the original size and only once.
+        if scale >= 0.999 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_owned());
+            }
+            if let Ok(avif) = encode_avif(&candidate, AVIF_QUALITY, AVIF_SPEED) {
+                if avif.len() <= goal {
+                    notes.push(format!("AVIF q{AVIF_QUALITY} at {cw}×{ch} · {} MB", mb(avif.len())));
+                    return Ok(PreparedImage {
+                        bytes: avif,
+                        mime: "image/avif",
+                        ext: "avif",
+                        width: cw,
+                        height: ch,
+                        original_bytes,
+                        notes,
+                        quality: Some(AVIF_QUALITY),
+                    });
+                }
+                if avif.len() <= hard && fallback.is_none() {
+                    let mut fb_notes = notes.clone();
+                    fb_notes.push(format!("AVIF q{AVIF_QUALITY} at {cw}×{ch} · {} MB", mb(avif.len())));
+                    fallback = Some(PreparedImage {
+                        bytes: avif,
+                        mime: "image/avif",
+                        ext: "avif",
+                        width: cw,
+                        height: ch,
+                        original_bytes,
+                        notes: fb_notes,
+                        quality: Some(AVIF_QUALITY),
+                    });
+                }
+            }
+        }
+
+        // JPEG safety net (also covers builds/environments without AVIF).
+        for quality in JPEG_LADDER {
             if cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED.to_owned());
             }
@@ -148,8 +248,6 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
                     quality: Some(quality),
                 });
             }
-            // Remember the best payload that still respects the hard ceiling, in
-            // case downscaling stops before it reaches the softer web target.
             if jpeg.len() <= hard && fallback.is_none() {
                 let mut fb_notes = notes.clone();
                 fb_notes.push(format!("JPEG q{quality} at {cw}×{ch} · {} MB", mb(jpeg.len())));
@@ -570,11 +668,15 @@ mod tests {
         let png = encode_png(&img).unwrap();
         assert!(png.len() > WEB_TARGET_BYTES, "fixture too small: {} bytes", png.len());
         let out = prepare_image(&img, SAFE_LIMIT_BYTES).unwrap();
+        eprintln!("big screenshot: {} bytes {} {}", out.bytes.len(), out.mime, out.notes.join(" | "));
         assert!(out.bytes.len() <= WEB_TARGET_BYTES, "got {} bytes", out.bytes.len());
         assert!(out.bytes.len() <= WEB_HARD_LIMIT_BYTES);
-        assert_eq!(out.mime, "image/jpeg");
+        assert!(
+            matches!(out.mime, "image/avif" | "image/webp" | "image/jpeg"),
+            "unexpected mime {}",
+            out.mime
+        );
         assert_eq!((out.width, out.height), (1400, 900), "should stay full resolution");
-        assert!(out.quality.unwrap() >= 48);
     }
 
     #[test]
