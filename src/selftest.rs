@@ -572,3 +572,32 @@ fn cap_w(c: &capture::Capture) -> u32 {
 fn cap_h(c: &capture::Capture) -> u32 {
     c.height()
 }
+
+/// Copies a test image to the Windows clipboard and reads it back: isolates the
+/// clipboard layer from the key handling so a copy bug can be pinned down.
+pub fn clipboard_check() -> i32 {
+    use image::Rgba;
+    let img = RgbaImage::from_pixel(64, 48, Rgba([220, 40, 60, 255]));
+    let (w, h) = img.dimensions();
+    let set = arboard::Clipboard::new().and_then(|mut c| {
+        c.set_image(arboard::ImageData {
+            width: w as usize,
+            height: h as usize,
+            bytes: std::borrow::Cow::Owned(img.into_raw()),
+        })
+    });
+    match &set {
+        Ok(()) => println!("set_image ok"),
+        Err(e) => println!("set_image err: {e}"),
+    }
+    match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
+        Ok(g) => {
+            println!("get_image ok {}x{}", g.width, g.height);
+            0
+        }
+        Err(e) => {
+            println!("get_image err: {e}");
+            1
+        }
+    }
+}

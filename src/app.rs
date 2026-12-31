@@ -610,18 +610,7 @@ impl YoinkApp {
         if self.save_rx.is_some() {
             return;
         }
-        let (esc, ctrl_c, ctrl_s, ctrl_u, ctrl_z, ctrl_redo, enter) = ctx.input(|i| {
-            let ctrl = i.modifiers.command;
-            (
-                i.key_pressed(Key::Escape),
-                ctrl && i.key_pressed(Key::C),
-                ctrl && i.key_pressed(Key::S),
-                ctrl && i.key_pressed(Key::U),
-                ctrl && !i.modifiers.shift && i.key_pressed(Key::Z),
-                ctrl && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z))),
-                i.key_pressed(Key::Enter),
-            )
-        });
+        let Shortcuts { esc, ctrl_c, ctrl_s, ctrl_u, ctrl_z, ctrl_redo, enter } = Shortcuts::read(ctx);
 
         // Hotkey recorder: the next modifier+key combo becomes the capture hotkey.
         if self.recording_hotkey {
@@ -674,9 +663,6 @@ impl YoinkApp {
             if self.selection.is_some() {
                 self.tool = Some(tool);
                 self.palette_open = false;
-                if tool == Tool::Text {
-                    self.open_text_session();
-                }
             }
             return;
         }
@@ -916,30 +902,6 @@ impl YoinkApp {
                 Drag::None => {}
             }
         }
-    }
-
-    /// Opens the inline text editor with a caret already blinking: picking the
-    /// text tool should let you type straight away, no extra canvas click.
-    fn open_text_session(&mut self) {
-        let Some(cap) = self.capture.as_ref() else { return };
-        if self.text.is_some() {
-            return;
-        }
-        let scale = if cap.scale > 0.0 { cap.scale } else { 1.0 };
-        let (cw, ch) = (cap.width() as f32, cap.height() as f32);
-        let pos = match self.selection {
-            Some(sel) => {
-                let inset = 16.0 * scale;
-                Pos2::new(
-                    (sel.x0 + inset).min(sel.x1 - inset).clamp(0.0, cw),
-                    (sel.y0 + inset).min(sel.y1 - inset).clamp(0.0, ch),
-                )
-            }
-            None => Pos2::new(cw * 0.5 - 120.0 * scale, ch * 0.5 - 20.0 * scale),
-        };
-        self.text = Some(TextSession { pos, buffer: String::new(), size: 22.0 * scale, focus: true });
-        self.text_rect = None;
-        self.drag = Drag::None;
     }
 
     fn begin_tool(&mut self, tool: Tool, pos: Pos2) {
@@ -1768,9 +1730,14 @@ impl YoinkApp {
                             });
                     });
                 if let Some(resp) = edit_resp {
-                    if text.focus {
-                        focus_text_editor(ctx, resp.id, &text.buffer);
-                        text.focus = false;
+                    // The click that placed the box can make egui surrender focus
+                    // again, so keep asking until the editor really owns the caret.
+                    if text.focus && !ctx.input(|i| i.pointer.any_down()) {
+                        if ctx.memory(|m| m.has_focus(resp.id)) {
+                            text.focus = false;
+                        } else {
+                            focus_text_editor(ctx, resp.id, &text.buffer);
+                        }
                     }
                     self.text_rect = Some(resp.rect);
                     if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
@@ -2637,9 +2604,6 @@ impl YoinkApp {
                 Action::SetTool(tool) => {
                     self.tool = tool;
                     self.palette_open = false;
-                    if tool == Some(Tool::Text) {
-                        self.open_text_session();
-                    }
                 }
                 Action::TogglePalette => self.palette_open = !self.palette_open,
                 Action::SetInk(color) => {
@@ -3467,6 +3431,53 @@ fn toggle_setting_row(
             toggle_switch(ui, pal, on);
         },
     );
+}
+
+/// The overlay's keyboard shortcuts for this frame, read once so the decision
+/// logic can be unit-tested against a real egui input state.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Shortcuts {
+    esc: bool,
+    ctrl_c: bool,
+    ctrl_s: bool,
+    ctrl_u: bool,
+    ctrl_z: bool,
+    ctrl_redo: bool,
+    enter: bool,
+}
+
+impl Shortcuts {
+    /// Reads the shortcuts straight from this frame's key events. The modifiers
+    /// carried on the event are authoritative (egui's global `modifiers` only
+    /// updates on a separate ModifiersChanged event, which can be missed when
+    /// Ctrl is pressed together with the letter).
+    fn read(ctx: &Context) -> Self {
+        let mut out = Self::default();
+        ctx.input(|i| {
+            let held = i.modifiers.command;
+            for ev in &i.events {
+                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = ev else {
+                    continue;
+                };
+                if *repeat {
+                    continue;
+                }
+                let ctrl = modifiers.ctrl || modifiers.command || held;
+                match key {
+                    Key::Escape => out.esc = true,
+                    Key::C if ctrl => out.ctrl_c = true,
+                    Key::S if ctrl => out.ctrl_s = true,
+                    Key::U if ctrl => out.ctrl_u = true,
+                    Key::Z if ctrl && modifiers.shift => out.ctrl_redo = true,
+                    Key::Z if ctrl => out.ctrl_z = true,
+                    Key::Y if ctrl => out.ctrl_redo = true,
+                    Key::Enter => out.enter = true,
+                    _ => {}
+                }
+            }
+        });
+        out
+    }
 }
 
 /// Focuses the inline text editor immediately and places the caret at the end.
@@ -4358,6 +4369,47 @@ fn qa_release() -> ReleaseInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shortcuts_for(events: Vec<egui::Event>) -> Shortcuts {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { events, ..Default::default() };
+        ctx.begin_pass(input);
+        let got = Shortcuts::read(&ctx);
+        let _ = ctx.end_pass();
+        got
+    }
+
+    /// egui's `Modifiers::CTRL` const leaves `command` false, but real input sets
+    /// it (non-Mac); use the same shape the window backend produces.
+    fn ctrl_modifiers() -> egui::Modifiers {
+        egui::Modifiers { ctrl: true, command: true, ..Default::default() }
+    }
+
+    fn key_event(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn ctrl_c_reads_as_the_copy_shortcut() {
+        let got = shortcuts_for(vec![key_event(Key::C, ctrl_modifiers())]);
+        assert!(got.ctrl_c, "Ctrl+C must be recognised as copy");
+        assert!(!got.ctrl_s && !got.ctrl_u && !got.esc && !got.enter);
+    }
+
+    #[test]
+    fn plain_c_is_not_the_copy_shortcut() {
+        let got = shortcuts_for(vec![key_event(Key::C, egui::Modifiers::NONE)]);
+        assert!(!got.ctrl_c, "a bare C must never trigger copy");
+        assert_eq!(got, Shortcuts::default());
+    }
+
+    #[test]
+    fn ctrl_s_and_ctrl_u_map_to_save_and_upload() {
+        let save = shortcuts_for(vec![key_event(Key::S, ctrl_modifiers())]);
+        assert!(save.ctrl_s && !save.ctrl_c);
+        let upload = shortcuts_for(vec![key_event(Key::U, ctrl_modifiers())]);
+        assert!(upload.ctrl_u && !upload.ctrl_c);
+    }
 
     #[test]
     fn select_then_esc_closes_the_overlay() {

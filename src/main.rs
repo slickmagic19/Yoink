@@ -68,6 +68,10 @@ fn main() -> eframe::Result<()> {
         println!("Yoink {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if args.iter().any(|a| a == "--clipboard-selftest") {
+        let code = selftest::clipboard_check();
+        std::process::exit(code);
+    }
     if args.iter().any(|a| a == "--selftest") {
         let out = args
             .iter()
