@@ -210,7 +210,7 @@ pub fn fixture_desktop(w: u32, h: u32) -> RgbaImage {
     // Feature cards.
     let cards = [
         ("Select & annotate", "Pencil, line, arrow, box and text with a magnifier.", [0x00, 0x82, 0xFB, 255]),
-        ("Upload to imgbb", "Auto-compressed to stay under the 32 MB cap.", [0x0D, 0x86, 0x26, 255]),
+        ("Upload to imgbb", "Compressed for the web: 2 MB target, 5 MB max.", [0x0D, 0x86, 0x26, 255]),
         ("Copy the link", "The link lands on your clipboard the moment it's ready.", [0xF0, 0x9A, 0x0C, 255]),
     ];
     for (i, (title, body, dot)) in cards.iter().enumerate() {

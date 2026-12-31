@@ -1,8 +1,15 @@
 // Yoink — shared capture helpers: stitch tiles into one canvas, compress for
-// imgbb's 32 MB limit, and upload with progress.
+// the web, and upload with progress.
 
 export const IMGBB_ENDPOINT = 'https://api.imgbb.com/1/upload';
-export const UPLOAD_TARGET_BYTES = 30 * 1024 * 1024; // safe margin under imgbb's 32 MB cap
+// Compression policy: screenshots are optimized for the web, never for the
+// upload limit alone. Small ones stay lossless PNG, bigger ones become JPEG at
+// the highest quality that fits the 2 MB web target, and downscaling kicks in
+// only when the target cannot be met at full resolution. Nothing goes out above
+// the 5 MB hard ceiling (imgbb's own cap is 32 MB).
+export const PNG_KEEP_BYTES = 1024 * 1024;
+export const WEB_TARGET_BYTES = 2 * 1024 * 1024;
+export const WEB_HARD_LIMIT_BYTES = 5 * 1024 * 1024;
 export const MAX_CANVAS_EDGE = 16384;
 
 export function loadImage(src) {
@@ -87,8 +94,10 @@ function downscale(canvas, scale) {
 }
 
 /**
- * Compresses the stitched screenshot so the payload never exceeds imgbb's 32 MB
- * limit: PNG while it fits, then a JPEG quality ladder, then progressive downscale.
+ * Compresses the stitched screenshot for the web: PNG while it is small, then
+ * the highest JPEG quality that fits the 2 MB web target (92 → 86 → 80 → 72 →
+ * 64 → 56 → 48), downscaling only if full resolution cannot meet it. Never
+ * produces a payload above the 5 MB hard ceiling.
  */
 export async function prepareForUpload(canvas, { onStage = () => {}, isCancelled = () => false } = {}) {
   const fail = () => {
@@ -96,42 +105,51 @@ export async function prepareForUpload(canvas, { onStage = () => {}, isCancelled
     e.cancelled = true;
     return e;
   };
+  const LADDER = [0.92, 0.86, 0.8, 0.72, 0.64, 0.56, 0.48];
+
   onStage({ stage: 'compressing', detail: 'Encoding PNG…' });
   const png = await canvasToBlob(canvas, 'image/png');
   const original = png.size;
-  if (png.size <= UPLOAD_TARGET_BYTES) {
-    onStage({ stage: 'compressing', detail: `PNG ${formatBytes(png.size)} — under the limit` });
+  if (png.size <= PNG_KEEP_BYTES) {
+    onStage({ stage: 'compressing', detail: `PNG ${formatBytes(png.size)} — already web-ready` });
     return { blob: png, mime: 'image/png', width: canvas.width, height: canvas.height, original };
   }
   if (isCancelled()) throw fail();
 
-  for (const q of [0.93, 0.85, 0.75, 0.65, 0.55, 0.45]) {
+  let bestUnderHard = null;
+  let scale = 1;
+  for (;;) {
     if (isCancelled()) throw fail();
-    const blob = await canvasToBlob(canvas, 'image/jpeg', q);
-    onStage({ stage: 'compressing', detail: `JPEG q${Math.round(q * 100)} · ${formatBytes(blob.size)}` });
-    if (blob.size <= UPLOAD_TARGET_BYTES) {
-      return { blob, mime: 'image/jpeg', width: canvas.width, height: canvas.height, original, quality: q };
-    }
-  }
-
-  let scale = 0.85;
-  while (scale > 0.08) {
-    if (isCancelled()) throw fail();
-    const scaled = downscale(canvas, scale);
-    for (const q of [0.85, 0.7, 0.55]) {
+    const target = scale < 0.999 ? downscale(canvas, scale) : canvas;
+    for (const q of LADDER) {
       if (isCancelled()) throw fail();
-      const blob = await canvasToBlob(scaled, 'image/jpeg', q);
+      const blob = await canvasToBlob(target, 'image/jpeg', q);
       onStage({
         stage: 'compressing',
-        detail: `JPEG q${Math.round(q * 100)} · ${scaled.width}×${scaled.height} · ${formatBytes(blob.size)}`,
+        detail:
+          (scale < 0.999
+            ? `JPEG q${Math.round(q * 100)} · ${target.width}×${target.height} · ${formatBytes(blob.size)}`
+            : `JPEG q${Math.round(q * 100)} · ${formatBytes(blob.size)}`),
       });
-      if (blob.size <= UPLOAD_TARGET_BYTES) {
-        return { blob, mime: 'image/jpeg', width: scaled.width, height: scaled.height, original, quality: q };
+      if (blob.size <= WEB_TARGET_BYTES) {
+        return { blob, mime: 'image/jpeg', width: target.width, height: target.height, original, quality: q };
+      }
+      if (!bestUnderHard && blob.size <= WEB_HARD_LIMIT_BYTES) {
+        bestUnderHard = {
+          blob,
+          mime: 'image/jpeg',
+          width: target.width,
+          height: target.height,
+          original,
+          quality: q,
+        };
       }
     }
+    if (scale <= 0.3) break;
     scale *= 0.82;
   }
-  throw new Error('Couldn’t compress the screenshot under the 32 MB imgbb limit.');
+  if (bestUnderHard) return bestUnderHard;
+  throw new Error('Couldn’t compress the screenshot under 5 MB.');
 }
 
 export function blobToBase64(blob) {

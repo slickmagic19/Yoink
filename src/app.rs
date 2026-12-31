@@ -1834,7 +1834,7 @@ impl YoinkApp {
                                 });
                             });
                             ui.label(
-                                RichText::new("Encoding PNG and checking it fits imgbb's 32 MB limit")
+                                RichText::new("Compressing the screenshot for the web (2 MB target, 5 MB max)")
                                     .size(12.0)
                                     .color(DARK.text_secondary),
                             );

@@ -20,7 +20,13 @@ pub const IMGBB_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// Yoink keeps a safety margin below the cap so an upload can never be rejected for size.
 pub const SAFE_LIMIT_BYTES: usize = 30 * 1024 * 1024;
 /// Screenshots that encode to PNG at or under this size stay lossless.
-pub const PNG_PREFERRED_CAP: usize = 24 * 1024 * 1024;
+pub const PNG_KEEP_BYTES: usize = 1024 * 1024;
+/// What a shared link is compressed to: uploads aim to fit this, so the page
+/// loads fast for whoever opens the link.
+pub const WEB_TARGET_BYTES: usize = 2 * 1024 * 1024;
+/// Hard ceiling: nothing is uploaded above this; anything bigger is compressed
+/// hard (lower quality, then downscaled) until it fits.
+pub const WEB_HARD_LIMIT_BYTES: usize = 5 * 1024 * 1024;
 
 pub fn endpoint() -> String {
     std::env::var("YOINK_IMGBB_ENDPOINT")
@@ -65,11 +71,15 @@ pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
 /// Compression was cancelled by the user.
 pub const CANCELLED: &str = "cancelled";
 
-/// Compress an image so the encoded payload fits `limit` bytes.
+/// Compress an image for the web.
 ///
-/// 1. Encode lossless PNG. If it fits under `min(limit, PNG_PREFERRED_CAP)`, keep it.
-/// 2. Otherwise walk the JPEG quality ladder (93 → 85 → 75 → 65 → 55 → 45) at full
-///    resolution, then downscale (~×0.82) and retry, until the payload fits.
+/// 1. Small screenshots stay lossless PNG (at or under 1 MB).
+/// 2. Anything larger walks the JPEG quality ladder (92 → 86 → 80 → 72 → 64 → 56 → 48)
+///    at full resolution and stops at the first quality that fits the web target
+///    (2 MB).
+/// 3. If even q48 is too big, the image is downscaled (×0.82) and the ladder is
+///    re-run, until the payload fits. Nothing is ever uploaded above the hard
+///    5 MB ceiling (or `limit`, whichever is smaller).
 pub fn prepare_image(img: &RgbaImage, limit: usize) -> Result<PreparedImage, String> {
     static NEVER: AtomicBool = AtomicBool::new(false);
     prepare_image_with(img, limit, &NEVER)
@@ -77,14 +87,17 @@ pub fn prepare_image(img: &RgbaImage, limit: usize) -> Result<PreparedImage, Str
 
 /// Same as [`prepare_image`], but polls `cancel` between ladder steps.
 pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) -> Result<PreparedImage, String> {
-    const LADDER: [u8; 6] = [93, 85, 75, 65, 55, 45];
+    const LADDER: [u8; 7] = [92, 86, 80, 72, 64, 56, 48];
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return Err("The image is empty".to_owned());
     }
+    let hard = limit.min(WEB_HARD_LIMIT_BYTES);
+    let goal = limit.min(WEB_TARGET_BYTES);
     let png = encode_png(img)?;
     let original_bytes = png.len();
-    if png.len() <= limit.min(PNG_PREFERRED_CAP) {
+    // Small screenshots stay lossless: a PNG under a megabyte loads instantly.
+    if original_bytes <= goal.min(PNG_KEEP_BYTES) {
         return Ok(PreparedImage {
             bytes: png,
             mime: "image/png",
@@ -97,12 +110,14 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
         });
     }
 
-    let mut scale: f32 = 1.0;
     let mut notes = vec![format!(
-        "PNG was {} MB (limit {} MB) — optimizing",
+        "PNG was {} MB — compressing for web (target {} MB, max {} MB)",
         mb(original_bytes),
-        mb(limit)
+        mb(goal),
+        mb(hard)
     )];
+    let mut scale: f32 = 1.0;
+    let mut fallback: Option<PreparedImage> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_owned());
@@ -120,8 +135,8 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
                 return Err(CANCELLED.to_owned());
             }
             let jpeg = encode_jpeg(&candidate, quality)?;
-            if jpeg.len() <= limit {
-                notes.push(format!("JPEG q{quality} at {cw}×{ch}"));
+            if jpeg.len() <= goal {
+                notes.push(format!("JPEG q{quality} at {cw}×{ch} · {} MB", mb(jpeg.len())));
                 return Ok(PreparedImage {
                     bytes: jpeg,
                     mime: "image/jpeg",
@@ -133,12 +148,31 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
                     quality: Some(quality),
                 });
             }
+            // Remember the best payload that still respects the hard ceiling, in
+            // case downscaling stops before it reaches the softer web target.
+            if jpeg.len() <= hard && fallback.is_none() {
+                let mut fb_notes = notes.clone();
+                fb_notes.push(format!("JPEG q{quality} at {cw}×{ch} · {} MB", mb(jpeg.len())));
+                fallback = Some(PreparedImage {
+                    bytes: jpeg,
+                    mime: "image/jpeg",
+                    ext: "jpg",
+                    width: cw,
+                    height: ch,
+                    original_bytes,
+                    notes: fb_notes,
+                    quality: Some(quality),
+                });
+            }
         }
-        if scale > 0.3 {
-            scale *= 0.82;
-        } else {
-            return Err(format!("Could not compress the image under {} MB", mb(limit)));
+        if scale <= 0.3 {
+            break;
         }
+        scale *= 0.82;
+    }
+    match fallback {
+        Some(f) => Ok(f),
+        None => Err(format!("Could not compress the image under {} MB", mb(goal))),
     }
 }
 
@@ -526,6 +560,21 @@ mod tests {
         assert!(out.bytes.starts_with(&[0xFF, 0xD8]), "expected JPEG SOI");
         assert!(out.quality.is_some());
         assert!(!out.notes.is_empty());
+    }
+
+    #[test]
+    fn big_screenshot_is_web_optimized() {
+        // A noisy full-page screenshot encodes to several MB of PNG; the web
+        // path must bring it under the 2 MB target as JPEG at full resolution.
+        let img = noise(1400, 900, 11);
+        let png = encode_png(&img).unwrap();
+        assert!(png.len() > WEB_TARGET_BYTES, "fixture too small: {} bytes", png.len());
+        let out = prepare_image(&img, SAFE_LIMIT_BYTES).unwrap();
+        assert!(out.bytes.len() <= WEB_TARGET_BYTES, "got {} bytes", out.bytes.len());
+        assert!(out.bytes.len() <= WEB_HARD_LIMIT_BYTES);
+        assert_eq!(out.mime, "image/jpeg");
+        assert_eq!((out.width, out.height), (1400, 900), "should stay full resolution");
+        assert!(out.quality.unwrap() >= 48);
     }
 
     #[test]
