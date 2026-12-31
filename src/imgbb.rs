@@ -19,8 +19,6 @@ pub const IMGBB_ENDPOINT: &str = "https://api.imgbb.com/1/upload";
 pub const IMGBB_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// Yoink keeps a safety margin below the cap so an upload can never be rejected for size.
 pub const SAFE_LIMIT_BYTES: usize = 30 * 1024 * 1024;
-/// Screenshots that encode to PNG at or under this size stay lossless.
-pub const PNG_KEEP_BYTES: usize = 1024 * 1024;
 /// What a shared link is compressed to: uploads aim to fit this, so the page
 /// loads fast for whoever opens the link.
 pub const WEB_TARGET_BYTES: usize = 2 * 1024 * 1024;
@@ -49,6 +47,9 @@ pub struct PreparedImage {
     pub quality: Option<u8>,
 }
 
+/// PNG encoding stays available for lossless exports (saving to disk); uploads
+/// are always WebP.
+#[allow(dead_code)]
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive);
@@ -58,6 +59,7 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+#[allow(dead_code)]
 pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
     let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
     let mut buf = Vec::new();
@@ -68,43 +70,32 @@ pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Lossless WebP: identical pixels to the PNG source, usually a third of the
-/// size for screenshots.
+/// Lossless WebP: identical pixels to the PNG source, a fraction of the size.
 pub fn encode_webp_lossless(img: &RgbaImage) -> Result<Vec<u8>, String> {
-    use image::ImageEncoder;
-    let mut buf = Vec::new();
-    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut buf);
-    enc.write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
-        .map_err(|e| format!("WebP encode failed: {e}"))?;
-    Ok(buf)
+    let enc = webp::Encoder::from_rgba(img.as_raw(), img.width(), img.height());
+    Ok(enc.encode_lossless().to_vec())
 }
 
-/// AVIF: far smaller than JPEG at the same visual quality, which is what keeps
-/// full-page screenshots small enough to load quickly from a link.
-pub fn encode_avif(img: &RgbaImage, quality: u8, speed: u8) -> Result<Vec<u8>, String> {
-    use image::ImageEncoder;
-    let mut buf = Vec::new();
-    let enc = image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut buf, speed, quality);
-    enc.write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
-        .map_err(|e| format!("AVIF encode failed: {e}"))?;
-    Ok(buf)
+/// Lossy WebP at `quality` (0–100): the upload format — small and universally
+/// supported by browsers and imgbb.
+pub fn encode_webp(img: &RgbaImage, quality: f32) -> Result<Vec<u8>, String> {
+    let enc = webp::Encoder::from_rgba(img.as_raw(), img.width(), img.height());
+    Ok(enc.encode(quality).to_vec())
 }
 
 /// Compression was cancelled by the user.
 pub const CANCELLED: &str = "cancelled";
 
-/// Compress an image for the web, lossless wherever it can be.
+/// Compress an image for the web. WebP is the upload format: never PNG.
 ///
-/// 1. PNGs at or under 1 MB stay as they are (lossless, instant to load).
-/// 2. Otherwise lossless WebP is tried first: same pixels as the PNG, usually a
-///    third of the size. If it fits the 2 MB web target, that is the answer.
-/// 3. Next AVIF (q80 → 68 → 56 → 44, full resolution): a fraction of the JPEG
-///    size at the same visual quality, so almost every screenshot lands far
-///    under the target.
-/// 4. If AVIF cannot meet the target at full resolution the image is downscaled
-///    (×0.82) and retried, and the JPEG ladder stays as the safety net.
-///
-/// Nothing is ever uploaded above the hard 5 MB ceiling (or `limit`).
+/// 1. Lossless WebP first (identical pixels). If it fits the 2 MB web target,
+///    that is the upload — no visible quality loss at all.
+/// 2. Otherwise lossy WebP walks the quality ladder (92 → 84 → 76 → 68 → 60 →
+///    52 → 44) at full resolution and stops at the first setting that fits the
+///    target.
+/// 3. If even q44 is too big the image is downscaled (×0.82) and the ladder is
+///    re-run, so nothing is ever uploaded above the hard 5 MB ceiling (or
+///    `limit`).
 pub fn prepare_image(img: &RgbaImage, limit: usize) -> Result<PreparedImage, String> {
     static NEVER: AtomicBool = AtomicBool::new(false);
     prepare_image_with(img, limit, &NEVER)
@@ -112,23 +103,21 @@ pub fn prepare_image(img: &RgbaImage, limit: usize) -> Result<PreparedImage, Str
 
 /// Same as [`prepare_image`], but polls `cancel` between ladder steps.
 pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) -> Result<PreparedImage, String> {
-    const JPEG_LADDER: [u8; 5] = [90, 80, 70, 58, 48];
-    const AVIF_QUALITY: u8 = 80;
-    const AVIF_SPEED: u8 = 10;
+    const WEBP_LADDER: [f32; 7] = [92.0, 84.0, 76.0, 68.0, 60.0, 52.0, 44.0];
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return Err("The image is empty".to_owned());
     }
     let hard = limit.min(WEB_HARD_LIMIT_BYTES);
     let goal = limit.min(WEB_TARGET_BYTES);
-    let png = encode_png(img)?;
-    let original_bytes = png.len();
-    // Small screenshots stay lossless: a PNG under a megabyte loads instantly.
-    if original_bytes <= goal.min(PNG_KEEP_BYTES) {
+
+    let lossless = encode_webp_lossless(img)?;
+    let original_bytes = lossless.len();
+    if original_bytes <= goal {
         return Ok(PreparedImage {
-            bytes: png,
-            mime: "image/png",
-            ext: "png",
+            bytes: lossless,
+            mime: "image/webp",
+            ext: "webp",
             width: w,
             height: h,
             original_bytes,
@@ -136,45 +125,26 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
             quality: None,
         });
     }
-
     let mut notes = vec![format!(
-        "PNG was {} MB — compressing for web (target {} MB, max {} MB)",
+        "lossless WebP was {} MB — compressing for web (target {} MB, max {} MB)",
         mb(original_bytes),
         mb(goal),
         mb(hard)
     )];
-
-    // Lossless pass: WebP keeps every pixel and is much smaller than PNG.
     let mut fallback: Option<PreparedImage> = None;
-    let webp_opt = encode_webp_lossless(img).ok().filter(|w| w.len() < original_bytes);
-    if let Some(webp) = webp_opt {
-        if webp.len() <= goal {
-            notes.push(format!("lossless WebP {} MB", mb(webp.len())));
-            return Ok(PreparedImage {
-                bytes: webp,
-                mime: "image/webp",
-                ext: "webp",
-                width: w,
-                height: h,
-                original_bytes,
-                notes,
-                quality: None,
-            });
-        }
-        if webp.len() <= hard {
-            let mut fb_notes = notes.clone();
-            fb_notes.push(format!("lossless WebP {} MB", mb(webp.len())));
-            fallback = Some(PreparedImage {
-                bytes: webp,
-                mime: "image/webp",
-                ext: "webp",
-                width: w,
-                height: h,
-                original_bytes,
-                notes: fb_notes,
-                quality: None,
-            });
-        }
+    if original_bytes <= hard {
+        let mut fb_notes = notes.clone();
+        fb_notes.push(format!("lossless WebP {} MB", mb(original_bytes)));
+        fallback = Some(PreparedImage {
+            bytes: lossless,
+            mime: "image/webp",
+            ext: "webp",
+            width: w,
+            height: h,
+            original_bytes,
+            notes: fb_notes,
+            quality: None,
+        });
     }
 
     let mut scale: f32 = 1.0;
@@ -190,76 +160,36 @@ pub fn prepare_image_with(img: &RgbaImage, limit: usize, cancel: &AtomicBool) ->
             img.clone()
         };
         let (cw, ch) = candidate.dimensions();
-
-        // AVIF, full resolution only, one shot at high quality: the same visual
-        // quality for a fraction of the JPEG bytes. AV1 encoding is expensive,
-        // so it is only tried at the original size and only once.
-        if scale >= 0.999 {
+        for quality in WEBP_LADDER {
             if cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED.to_owned());
             }
-            if let Ok(avif) = encode_avif(&candidate, AVIF_QUALITY, AVIF_SPEED) {
-                if avif.len() <= goal {
-                    notes.push(format!("AVIF q{AVIF_QUALITY} at {cw}×{ch} · {} MB", mb(avif.len())));
-                    return Ok(PreparedImage {
-                        bytes: avif,
-                        mime: "image/avif",
-                        ext: "avif",
-                        width: cw,
-                        height: ch,
-                        original_bytes,
-                        notes,
-                        quality: Some(AVIF_QUALITY),
-                    });
-                }
-                if avif.len() <= hard && fallback.is_none() {
-                    let mut fb_notes = notes.clone();
-                    fb_notes.push(format!("AVIF q{AVIF_QUALITY} at {cw}×{ch} · {} MB", mb(avif.len())));
-                    fallback = Some(PreparedImage {
-                        bytes: avif,
-                        mime: "image/avif",
-                        ext: "avif",
-                        width: cw,
-                        height: ch,
-                        original_bytes,
-                        notes: fb_notes,
-                        quality: Some(AVIF_QUALITY),
-                    });
-                }
-            }
-        }
-
-        // JPEG safety net (also covers builds/environments without AVIF).
-        for quality in JPEG_LADDER {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CANCELLED.to_owned());
-            }
-            let jpeg = encode_jpeg(&candidate, quality)?;
-            if jpeg.len() <= goal {
-                notes.push(format!("JPEG q{quality} at {cw}×{ch} · {} MB", mb(jpeg.len())));
+            let bytes = encode_webp(&candidate, quality)?;
+            if bytes.len() <= goal {
+                notes.push(format!("WebP q{} at {cw}×{ch} · {} MB", quality as u8, mb(bytes.len())));
                 return Ok(PreparedImage {
-                    bytes: jpeg,
-                    mime: "image/jpeg",
-                    ext: "jpg",
+                    bytes,
+                    mime: "image/webp",
+                    ext: "webp",
                     width: cw,
                     height: ch,
                     original_bytes,
                     notes,
-                    quality: Some(quality),
+                    quality: Some(quality as u8),
                 });
             }
-            if jpeg.len() <= hard && fallback.is_none() {
+            if bytes.len() <= hard && fallback.is_none() {
                 let mut fb_notes = notes.clone();
-                fb_notes.push(format!("JPEG q{quality} at {cw}×{ch} · {} MB", mb(jpeg.len())));
+                fb_notes.push(format!("WebP q{} at {cw}×{ch} · {} MB", quality as u8, mb(bytes.len())));
                 fallback = Some(PreparedImage {
-                    bytes: jpeg,
-                    mime: "image/jpeg",
-                    ext: "jpg",
+                    bytes,
+                    mime: "image/webp",
+                    ext: "webp",
                     width: cw,
                     height: ch,
                     original_bytes,
                     notes: fb_notes,
-                    quality: Some(quality),
+                    quality: Some(quality as u8),
                 });
             }
         }
@@ -640,12 +570,14 @@ mod tests {
     }
 
     #[test]
-    fn small_image_stays_png() {
+    fn small_image_is_lossless_webp() {
         let img = RgbaImage::from_pixel(64, 32, Rgba([255, 255, 255, 255]));
         let out = prepare_image(&img, SAFE_LIMIT_BYTES).unwrap();
-        assert_eq!(out.mime, "image/png");
+        assert_eq!(out.mime, "image/webp");
+        assert!(out.quality.is_none(), "small images stay lossless");
         assert!(out.bytes.len() < 1024);
-        assert!(out.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(&out.bytes[0..4], b"RIFF");
+        assert_eq!(&out.bytes[8..12], b"WEBP");
     }
 
     #[test]
@@ -654,8 +586,8 @@ mod tests {
         let limit = 250 * 1024;
         let out = prepare_image(&img, limit).unwrap();
         assert!(out.bytes.len() <= limit, "got {} bytes for limit {limit}", out.bytes.len());
-        assert_eq!(out.mime, "image/jpeg");
-        assert!(out.bytes.starts_with(&[0xFF, 0xD8]), "expected JPEG SOI");
+        assert_eq!(out.mime, "image/webp");
+        assert_eq!(&out.bytes[0..4], b"RIFF");
         assert!(out.quality.is_some());
         assert!(!out.notes.is_empty());
     }
@@ -671,11 +603,7 @@ mod tests {
         eprintln!("big screenshot: {} bytes {} {}", out.bytes.len(), out.mime, out.notes.join(" | "));
         assert!(out.bytes.len() <= WEB_TARGET_BYTES, "got {} bytes", out.bytes.len());
         assert!(out.bytes.len() <= WEB_HARD_LIMIT_BYTES);
-        assert!(
-            matches!(out.mime, "image/avif" | "image/webp" | "image/jpeg"),
-            "unexpected mime {}",
-            out.mime
-        );
+        assert_eq!(out.mime, "image/webp", "uploads are always WebP");
         assert_eq!((out.width, out.height), (1400, 900), "should stay full resolution");
     }
 

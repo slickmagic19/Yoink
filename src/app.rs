@@ -674,17 +674,18 @@ impl YoinkApp {
             if self.selection.is_some() {
                 self.tool = Some(tool);
                 self.palette_open = false;
+                if tool == Tool::Text {
+                    self.open_text_session();
+                }
             }
             return;
         }
-        if self.selection.is_some() {
-            if ctrl_c || enter {
-                self.copy_and_close(ctx);
-            } else if ctrl_s {
-                self.save_dialog(ctx);
-            } else if ctrl_u {
-                self.start_upload(ctx);
-            }
+        if ctrl_c || (enter && self.selection.is_some()) {
+            self.copy_and_close(ctx);
+        } else if ctrl_s {
+            self.save_dialog(ctx);
+        } else if ctrl_u {
+            self.start_upload(ctx);
         }
     }
 
@@ -917,6 +918,30 @@ impl YoinkApp {
         }
     }
 
+    /// Opens the inline text editor with a caret already blinking: picking the
+    /// text tool should let you type straight away, no extra canvas click.
+    fn open_text_session(&mut self) {
+        let Some(cap) = self.capture.as_ref() else { return };
+        if self.text.is_some() {
+            return;
+        }
+        let scale = if cap.scale > 0.0 { cap.scale } else { 1.0 };
+        let (cw, ch) = (cap.width() as f32, cap.height() as f32);
+        let pos = match self.selection {
+            Some(sel) => {
+                let inset = 16.0 * scale;
+                Pos2::new(
+                    (sel.x0 + inset).min(sel.x1 - inset).clamp(0.0, cw),
+                    (sel.y0 + inset).min(sel.y1 - inset).clamp(0.0, ch),
+                )
+            }
+            None => Pos2::new(cw * 0.5 - 120.0 * scale, ch * 0.5 - 20.0 * scale),
+        };
+        self.text = Some(TextSession { pos, buffer: String::new(), size: 22.0 * scale, focus: true });
+        self.text_rect = None;
+        self.drag = Drag::None;
+    }
+
     fn begin_tool(&mut self, tool: Tool, pos: Pos2) {
         let scale = self.capture.as_ref().map(|c| c.scale).unwrap_or(1.0);
         let width = 3.5 * scale;
@@ -1028,12 +1053,22 @@ impl YoinkApp {
 
     fn export_image(&self) -> Option<RgbaImage> {
         let cap = self.capture.as_ref()?;
-        let sel = self.selection?;
-        if sel.width_px() < 2 || sel.height_px() < 2 {
-            return None;
+        match self.selection {
+            // No selection yet: copy/save/upload the whole screen instead of
+            // silently doing nothing.
+            None => Some(annotate::render_region(
+                &cap.image,
+                (0, 0, cap.width(), cap.height()),
+                &self.annotations,
+            )),
+            Some(sel) => {
+                if sel.width_px() < 2 || sel.height_px() < 2 {
+                    return None;
+                }
+                let (x, y, w, h) = sel.pixel_bounds((cap.width(), cap.height()));
+                Some(annotate::render_region(&cap.image, (x, y, w, h), &self.annotations))
+            }
         }
-        let (x, y, w, h) = sel.pixel_bounds((cap.width(), cap.height()));
-        Some(annotate::render_region(&cap.image, (x, y, w, h), &self.annotations))
     }
 
     fn flash_and_close(&mut self, ctx: &Context, text: &str, kind: ToastKind) {
@@ -2602,6 +2637,9 @@ impl YoinkApp {
                 Action::SetTool(tool) => {
                     self.tool = tool;
                     self.palette_open = false;
+                    if tool == Some(Tool::Text) {
+                        self.open_text_session();
+                    }
                 }
                 Action::TogglePalette => self.palette_open = !self.palette_open,
                 Action::SetInk(color) => {

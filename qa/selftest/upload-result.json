@@ -1,16 +1,16 @@
 {
   "delete_url": "https://ibb.co/delete/selftest",
-  "elapsed_ms": 8,
-  "mock_endpoint": "http://127.0.0.1:38922/1/upload",
+  "elapsed_ms": 47,
+  "mock_endpoint": "http://127.0.0.1:21714/1/upload",
   "prepared": {
-    "bytes": 37956,
+    "bytes": 25936,
     "height": 271,
-    "mime": "image/png",
-    "original_bytes": 37956,
+    "mime": "image/webp",
+    "original_bytes": 25936,
     "width": 612
   },
-  "progress_events": 4,
-  "request_body_bytes": 54153,
+  "progress_events": 3,
+  "request_body_bytes": 36727,
   "url": "https://i.ibb.co/selftest/yoink-selftest.png",
   "viewer_url": "https://ibb.co/selftest"
 }
