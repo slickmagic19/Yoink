@@ -254,6 +254,10 @@ pub struct YoinkApp {
     qa: Option<QaRuntime>,
     qa_cursor: Option<Pos2>,
     idle_hidden: bool,
+    /// Set while the overlay window still has to be shown, after its size and
+    /// position have gone through winit (showing it in the same pass made the
+    /// window appear at its tiny idle size for a frame or two).
+    pending_show: bool,
     /// Registry-backed state of "Launch Yoink when Windows starts".
     startup_on: bool,
     startup_error: Option<String>,
@@ -336,6 +340,7 @@ impl YoinkApp {
             qa: None,
             qa_cursor: None,
             idle_hidden: false,
+            pending_show: false,
             startup_on: false,
             startup_error: None,
             recording_hotkey: false,
@@ -419,8 +424,13 @@ impl YoinkApp {
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        // Visible(true) is sent from `logic` on the next pass: the size and
+        // position commands above have to land first, otherwise the window shows
+        // at its tiny idle size for a frame or two (a flash over the desktop).
+        self.pending_show = true;
+        ctx.request_repaint();
+        let _ = strip_overlay_resize_frame(cap.origin, (cap.width() as i32, cap.height() as i32));
+        start_z_order_guard();
 
         self.capture = Some(cap);
         self.capture_tex = Some(tex);
@@ -456,6 +466,7 @@ impl YoinkApp {
 
     fn close_overlay(&mut self, ctx: &Context) {
         release_mouse_capture();
+        OVERLAY_ZGUARD.store(false, std::sync::atomic::Ordering::SeqCst);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.reset_selection();
         self.settings_open = false;
@@ -3684,38 +3695,76 @@ unsafe extern "system" fn find_visible_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::core::BOOL {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
-    let ctx = &mut *(lparam as *mut (u32, windows_sys::Win32::Foundation::HWND));
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    // ctx: (pid, best hwnd, best weighted area)
+    let ctx = &mut *(lparam as *mut (u32, windows_sys::Win32::Foundation::HWND, i64));
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid == ctx.0 && IsWindowVisible(hwnd) != 0 {
+    if pid != ctx.0 {
+        return 1;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut r) == 0 {
+        return 1;
+    }
+    let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+    // Visible windows win ties (the 6x6 tray helper is visible, the overlay is
+    // not until its first frame).
+    let area = area * if IsWindowVisible(hwnd) != 0 { 4 } else { 1 };
+    if area > ctx.2 {
+        ctx.2 = area;
         ctx.1 = hwnd;
-        return 0;
     }
     1
 }
 
-/// Finds our visible top-level window by process id (works even when the window
-/// isn't the active one, unlike GetActiveWindow).
+/// Finds our largest top-level window by process id (works even when the window
+/// isn't the active one, unlike GetActiveWindow, and works while it is still
+/// hidden, so style/geometry/z-order can be applied before the first frame).
 #[cfg(windows)]
 fn find_visible_hwnd() -> windows_sys::Win32::Foundation::HWND {
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-    let mut ctx: (u32, windows_sys::Win32::Foundation::HWND) = (std::process::id(), std::ptr::null_mut());
+    let mut ctx: (u32, windows_sys::Win32::Foundation::HWND, i64) =
+        (std::process::id(), std::ptr::null_mut(), 0);
     unsafe {
         EnumWindows(Some(find_visible_proc), &mut ctx as *mut _ as isize);
     }
     ctx.1
 }
 
-/// Belt-and-braces: removes the Win32 frame styles from the overlay window and
-/// pins its *client* area onto the exact physical screen bounds.
-/// A borderless window that keeps WS_BORDER | WS_DLGFRAME (what winit leaves
-/// behind) still has a non-client "caption" strip, so dragging the top edge
-/// moves the overlay. Turning it into a pure WS_POPUP makes every pixel client
-/// area: no resize arrows, no window drags, only selection drags. Even then a
-/// popup can keep a 1px non-client sliver at the top, which shows up as an
-/// uncovered bright line where clicks never reach the canvas, so the window is
-/// re-placed with the non-client offsets compensated to cover `origin..size`.
+/// True when a shell taskbar sits above `hwnd` in the z-order. Walks the real
+/// z-order chain from the topmost window down (GetTopWindow/GetWindow) and stops
+/// at whichever comes first.
+#[cfg(windows)]
+fn taskbar_is_above(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetTopWindow, GetWindow, GW_HWNDNEXT,
+    };
+    unsafe {
+        let mut h = GetTopWindow(std::ptr::null_mut());
+        let mut guard = 0;
+        while !h.is_null() && guard < 4000 {
+            guard += 1;
+            if h == hwnd {
+                return false;
+            }
+            let mut buf = [0u16; 32];
+            let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+            if n > 0 {
+                let name = String::from_utf16_lossy(&buf[..n as usize]);
+                if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+                    return true;
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT);
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn strip_overlay_resize_frame(origin: (i32, i32), size: (i32, i32)) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -3790,19 +3839,21 @@ fn strip_overlay_resize_frame(origin: (i32, i32), size: (i32, i32)) -> bool {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        // The Windows taskbar (Shell_TrayWnd) is topmost as well and sits above a
-        // merely topmost window in the z-order, so the bottom of the screen fell
-        // behind it and could not be selected. Put the overlay at the top of the
-        // topmost band so it covers the taskbar too.
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        // The Windows taskbar (Shell_TrayWnd) is topmost as well and can end up
+        // above a merely topmost window, which left the bottom of the screen
+        // behind it. Raise only when it actually is above us: an unconditional
+        // re-raise every tick made the taskbar blink over and under the overlay.
+        if taskbar_is_above(hwnd) {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         true
     }
 }
@@ -3821,6 +3872,66 @@ fn grab_mouse_capture() {
         }
     }
 }
+/// True while the capture overlay owns the screen. A watchdog thread keeps the
+/// overlay above the shell taskbar for that whole time.
+static OVERLAY_ZGUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The taskbar re-asserts itself above other topmost windows every so often, so
+/// polling it in the UI loop left a visible over/under blink. This watcher runs
+/// at ~4 ms and only touches the window when the taskbar actually got above it,
+/// so the taskbar never shows over the overlay for more than a frame.
+#[cfg(windows)]
+fn start_z_order_guard() {
+    use std::sync::atomic::Ordering;
+    if OVERLAY_ZGUARD.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        while OVERLAY_ZGUARD.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(4));
+            let hwnd = find_visible_hwnd();
+            if hwnd.is_null() {
+                continue;
+            }
+            // Shell_TrayWnd is hidden while the overlay is up, so anything above
+            // us is the taskbar coming back.
+            if taskbar_is_above(hwnd) {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    });
+}
+#[cfg(not(windows))]
+fn start_z_order_guard() {}
+
+/// Shows the overlay window without winit's ordering, so the first visible frame
+/// is already the full-screen one.
+#[cfg(windows)]
+fn show_overlay_hwnd() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_SHOW};
+    unsafe {
+        let h = find_visible_hwnd();
+        if !h.is_null() && IsWindowVisible(h) == 0 {
+            ShowWindow(h, SW_SHOW);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn show_overlay_hwnd() {}
+
 #[cfg(windows)]
 fn release_mouse_capture() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -3953,6 +4064,20 @@ impl eframe::App for YoinkApp {
     /// events, upload progress and timers keep working from the tray).
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_hooks(ctx);
+        if self.pending_show {
+            if let Some(cap) = &self.capture {
+                let bounds = (cap.origin, (cap.width() as i32, cap.height() as i32));
+                self.pending_show = false;
+                // Place it at full-screen size with the window still hidden, then
+                // show exactly that frame.
+                let _ = strip_overlay_resize_frame(bounds.0, bounds.1);
+                show_overlay_hwnd();
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            } else {
+                self.pending_show = false;
+            }
+        }
         self.pump_upload(ctx);
         self.pump_save(ctx);
         self.pump_update(ctx);
@@ -3969,7 +4094,7 @@ impl eframe::App for YoinkApp {
             // Until the window exists, retry quickly so the overlay lands on the
             // exact screen rect on its first visible frame.
             self.focus_retry_at =
-                Instant::now() + if applied { Duration::from_millis(400) } else { Duration::from_millis(30) };
+                Instant::now() + if applied { Duration::from_millis(120) } else { Duration::from_millis(30) };
             if !applied {
                 ctx.request_repaint_after(Duration::from_millis(30));
             }

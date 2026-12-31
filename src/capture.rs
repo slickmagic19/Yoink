@@ -33,6 +33,35 @@ impl Capture {
 }
 
 /// Captures the union of all monitors.
+/// Logical size of the whole virtual screen. The window builder uses this as its
+/// default size so the overlay never flashes at a small default size before the
+/// per-capture sizing commands land.
+pub fn virtual_screen_logical_size() -> Option<(f32, f32)> {
+    let screens = screenshots::Screen::all().ok()?;
+    if screens.is_empty() {
+        return None;
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut scale: f32 = 1.0;
+    for s in &screens {
+        let d = &s.display_info;
+        min_x = min_x.min(d.x);
+        min_y = min_y.min(d.y);
+        max_x = max_x.max(d.x + d.width as i32);
+        max_y = max_y.max(d.y + d.height as i32);
+        if d.scale_factor > scale {
+            scale = d.scale_factor;
+        }
+    }
+    Some((
+        (max_x - min_x) as f32 / scale,
+        (max_y - min_y) as f32 / scale,
+    ))
+}
+
 pub fn capture_virtual_screen() -> Result<Capture, String> {
     let screens = screenshots::Screen::all().map_err(|e| format!("Could not enumerate displays: {e}"))?;
     if screens.is_empty() {

@@ -88,6 +88,10 @@ fn main() -> eframe::Result<()> {
     }
 
     let icon = Arc::new(egui::IconData { rgba: icons::tray_icon(64), width: 64, height: 64 });
+    // Start at the full screen size: winit shows the window with its builder
+    // size for a frame or two before the capture commands are applied, and a
+    // small default made the overlay flash over the desktop/taskbar first.
+    let screen_size = capture::virtual_screen_logical_size().unwrap_or((1280.0, 800.0));
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -98,7 +102,7 @@ fn main() -> eframe::Result<()> {
             .with_always_on_top()
             .with_visible(false)
             .with_taskbar(false)
-            .with_inner_size([640.0, 400.0])
+            .with_inner_size([screen_size.0, screen_size.1])
             .with_min_inner_size([320.0, 200.0])
             .with_icon(icon),
         ..Default::default()
