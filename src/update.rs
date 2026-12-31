@@ -13,7 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_LATEST_URL: &str = "https://api.github.com/repos/slickmagic19/Yoink/releases/latest";
+pub const REPO_URL: &str = "https://github.com/slickmagic19/Yoink";
+/// GitHub's web "latest release" endpoint. It answers with a 302 to
+/// `/releases/tag/<tag>` and is not subject to the 60 requests/hour anonymous
+/// REST API limit that kept returning HTTP 403.
+pub const DEFAULT_LATEST_URL: &str = "https://github.com/slickmagic19/Yoink/releases/latest";
+/// The REST API, used only as a fallback and to fetch release notes.
+pub const DEFAULT_API_URL: &str = "https://api.github.com/repos/slickmagic19/Yoink/releases/latest";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseInfo {
@@ -97,8 +103,100 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, String> {
 }
 
 /// Fetches the latest release from GitHub (blocking; call from a worker thread).
+///
+/// The version comes from the web endpoint's redirect (no API quota), the
+/// download link is built from the tag, and release notes are fetched from the
+/// REST API only when there is actually something new to install.
 pub fn check_latest() -> Result<ReleaseInfo, String> {
     let url = latest_url();
+    let mut info = match check_web(&url) {
+        Ok(info) => info,
+        Err(web_err) => return check_api(&DEFAULT_API_URL).map_err(|_| web_err),
+    };
+    if url == DEFAULT_LATEST_URL && info.notes.is_empty() && is_newer(&info.version, CURRENT_VERSION) {
+        if let Ok(api) = check_api(&DEFAULT_API_URL) {
+            if !api.notes.is_empty() {
+                info.notes = api.notes;
+            }
+        }
+    }
+    Ok(info)
+}
+
+fn user_agent() -> String {
+    format!("Yoink/{CURRENT_VERSION}")
+}
+
+/// Pulls the release tag out of a `.../releases/tag/v1.2.3` Location header.
+fn tag_from_location(location: &str) -> Option<String> {
+    let idx = location.find("/releases/tag/")?;
+    let rest = &location[idx + "/releases/tag/".len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_owned())
+    }
+}
+
+fn release_for_tag(tag: &str) -> ReleaseInfo {
+    ReleaseInfo {
+        version: tag.trim_start_matches(['v', 'V']).to_owned(),
+        tag: tag.to_owned(),
+        notes: String::new(),
+        asset_name: Some("yoink.exe".to_owned()),
+        download_url: Some(format!("{REPO_URL}/releases/download/{tag}/yoink.exe")),
+        size: None,
+    }
+}
+
+/// The web endpoint: 302 → `/releases/tag/<tag>`. A plain JSON body (a QA
+/// endpoint or a future API change) is parsed as a release too.
+fn check_web(url: &str) -> Result<ReleaseInfo, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", &user_agent())
+        .header("Accept", "application/vnd.github+json, text/html")
+        .call()
+        .map_err(|e| format!("Couldn't reach GitHub: {e}"))?;
+    let status = response.status().as_u16();
+    if status == 404 {
+        return Err("No releases have been published yet.".to_owned());
+    }
+    if (300..400).contains(&status) {
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        return match tag_from_location(&location) {
+            Some(tag) => Ok(release_for_tag(&tag)),
+            None => Err(format!("GitHub redirected without a release tag (HTTP {status}).")),
+        };
+    }
+    if status == 200 {
+        let body = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        if let Ok(info) = parse_release(&body) {
+            return Ok(info);
+        }
+        if let Some(tag) = tag_from_location(&body) {
+            return Ok(release_for_tag(&tag));
+        }
+        return Err("GitHub sent an unexpected reply.".to_owned());
+    }
+    Err(format!("GitHub returned HTTP {status}."))
+}
+
+/// The REST API (rate limited to 60 requests/hour per address without a token).
+fn check_api(url: &str) -> Result<ReleaseInfo, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .timeout_connect(Some(Duration::from_secs(6)))
@@ -106,14 +204,17 @@ pub fn check_latest() -> Result<ReleaseInfo, String> {
         .build()
         .into();
     let mut response = agent
-        .get(&url)
-        .header("User-Agent", &format!("Yoink/{CURRENT_VERSION}"))
+        .get(url)
+        .header("User-Agent", &user_agent())
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Couldn't reach GitHub: {e}"))?;
     let status = response.status().as_u16();
     if status == 404 {
         return Err("No releases have been published yet.".to_owned());
+    }
+    if status == 403 || status == 429 {
+        return Err("GitHub rate limited the request. Try again later.".to_owned());
     }
     if status != 200 {
         return Err(format!("GitHub returned HTTP {status}."));

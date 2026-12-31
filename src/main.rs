@@ -68,6 +68,19 @@ fn main() -> eframe::Result<()> {
         println!("Yoink {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if args.iter().any(|a| a == "--update-check") {
+        match update::check_latest() {
+            Ok(r) => println!(
+                "latest {} ({}) download={} notes={} chars",
+                r.version,
+                r.tag,
+                r.download_url.unwrap_or_default(),
+                r.notes.len()
+            ),
+            Err(e) => println!("update check failed: {e}"),
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--clipboard-selftest") {
         let code = selftest::clipboard_check();
         std::process::exit(code);
