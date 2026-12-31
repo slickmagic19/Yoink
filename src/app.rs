@@ -260,6 +260,8 @@ pub struct YoinkApp {
     pending_show: bool,
     /// `--update-dialog`: open the update check window on the first pass.
     open_update_on_start: bool,
+    /// `--settings-dialog`: open the settings window on the first pass.
+    open_settings_on_start: bool,
     /// Registry-backed state of "Launch Yoink when Windows starts".
     startup_on: bool,
     startup_error: Option<String>,
@@ -281,6 +283,7 @@ impl YoinkApp {
         auto_capture: bool,
         qa: Option<QaRuntime>,
         open_update_dialog: bool,
+        open_settings_dialog: bool,
     ) -> Self {
         let ctx = &cc.egui_ctx;
         theme::apply(ctx);
@@ -349,6 +352,7 @@ impl YoinkApp {
             idle_hidden: false,
             pending_show: false,
             open_update_on_start: open_update_dialog,
+            open_settings_on_start: open_settings_dialog,
             startup_on: false,
             startup_error: None,
             recording_hotkey: false,
@@ -1948,10 +1952,21 @@ impl YoinkApp {
         let registered = self.hooks.as_ref().map(|h| h.hotkeys.join(" + ")).unwrap_or_default();
         let has_key = self.api_key.is_some();
         let key_source = self.key_source.clone();
-        let inner_w: f32 = if self.settings_narrow { 420.0 } else { 536.0 };
+        // In its own window the dialog fills the window rather than floating in
+        // a card, so there is no dead space around it.
+        let in_window = self.capture.is_none();
+        let inner_w: f32 = if in_window {
+            560.0
+        } else if self.settings_narrow {
+            420.0
+        } else {
+            536.0
+        };
         // The dialog never grows past the screen: the grouped body scrolls inside a max height.
         let screen_h = ctx.content_rect().height();
-        let max_body = (screen_h - 210.0).max(200.0);
+        // In its own window the body keeps a fixed, comfortable height so the
+        // window does not shrink around the content.
+        let max_body = if in_window { 560.0 } else { (screen_h - 210.0).max(200.0) };
         let content_w = inner_w - 12.0;
         let card_w = content_w;
         let card_inner = card_w - 32.0;
@@ -1968,15 +1983,21 @@ impl YoinkApp {
         let current_theme = self.settings.theme.clone();
         let upd = self.update.clone();
 
-        Area::new(Id::unique("yoink-settings-dialog"))
+        let area = Area::new(Id::unique("yoink-settings-dialog"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(pal.surface)
-                    .stroke(Stroke::new(1.0, pal.border_emphasized))
-                    .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
-                    .shadow(if light { theme::elevation::high_light() } else { theme::elevation::high_dark() })
+                    .stroke(if in_window { Stroke::NONE } else { Stroke::new(1.0, pal.border_emphasized) })
+                    .corner_radius(CornerRadius::same(if in_window { 0 } else { theme::radius::CONTAINER }))
+                    .shadow(if in_window {
+                        egui::Shadow::NONE
+                    } else if light {
+                        theme::elevation::high_light()
+                    } else {
+                        theme::elevation::high_dark()
+                    })
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
@@ -2286,6 +2307,9 @@ impl YoinkApp {
                         });
                     });
             });
+        if in_window {
+            fit_dialog_window(ctx, area.response.rect.size());
+        }
 
         if let Some(id) = new_hotkey {
             actions.push(Action::SetHotkey(id));
@@ -2312,15 +2336,22 @@ impl YoinkApp {
         let pal = if light { theme::LIGHT } else { theme::DARK };
         let upd = self.update.clone();
         let current = update::CURRENT_VERSION;
-        Area::new(Id::unique("yoink-update-dialog"))
+        let in_window = self.capture.is_none();
+        let area = Area::new(Id::unique("yoink-update-dialog"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(pal.surface)
-                    .stroke(Stroke::new(1.0, pal.border_emphasized))
-                    .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
-                    .shadow(if light { theme::elevation::high_light() } else { theme::elevation::high_dark() })
+                    .stroke(if in_window { Stroke::NONE } else { Stroke::new(1.0, pal.border_emphasized) })
+                    .corner_radius(CornerRadius::same(if in_window { 0 } else { theme::radius::CONTAINER }))
+                    .shadow(if in_window {
+                        egui::Shadow::NONE
+                    } else if light {
+                        theme::elevation::high_light()
+                    } else {
+                        theme::elevation::high_dark()
+                    })
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_width(460.0);
@@ -2495,6 +2526,9 @@ impl YoinkApp {
                         }
                     });
             });
+        if in_window {
+            fit_dialog_window(ctx, area.response.rect.size());
+        }
     }
 
     fn paint_key_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -3505,6 +3539,15 @@ impl Shortcuts {
     }
 }
 
+/// Sizes a dialog's own window to the dialog it holds, so it opens snugly
+/// instead of leaving dead space around a floating card.
+fn fit_dialog_window(ctx: &Context, want: Vec2) {
+    let cur = ctx.content_rect().size();
+    if (want.x - cur.x).abs() > 6.0 || (want.y - cur.y).abs() > 6.0 {
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(want));
+    }
+}
+
 /// Focuses the inline text editor immediately and places the caret at the end.
 fn focus_text_editor(ctx: &Context, id: Id, buffer: &str) {
     ctx.memory_mut(|m| m.request_focus(id));
@@ -4142,6 +4185,11 @@ impl eframe::App for YoinkApp {
             self.update_dialog = true;
             self.open_dialog_window(ctx, Vec2::new(520.0, 340.0));
             self.start_update_check(ctx, true);
+        }
+        if std::mem::take(&mut self.open_settings_on_start) {
+            self.refresh_startup_state();
+            self.settings_open = true;
+            self.open_dialog_window(ctx, Vec2::new(600.0, 640.0));
         }
         if self.pending_show {
             if let Some(cap) = &self.capture {
