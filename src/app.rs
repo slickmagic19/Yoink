@@ -495,11 +495,13 @@ impl YoinkApp {
     /// Shows one of the app's own dialogs (Settings, update check) in a normal
     /// window. They used to open inside the capture overlay, which meant a
     /// screenshot was taken and the screen covered just to check for updates.
-    fn open_dialog_window(&mut self, ctx: &Context, size: Vec2) {
+    fn open_dialog_window(&mut self, ctx: &Context, size: Vec2, title: &str) {
         if self.capture.is_some() {
             return;
         }
         self.idle_hidden = false;
+        // A native Windows title names the dialog the user is looking at.
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Yoink")));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -511,6 +513,7 @@ impl YoinkApp {
     /// Hides the window again after a dialog closes without a capture behind it.
     fn hide_dialog_window(&mut self, ctx: &Context) {
         if self.capture.is_none() && !self.update_dialog && !self.settings_open && self.notice.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Title("Yoink".to_owned()));
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.idle_hidden = true;
         }
@@ -2017,11 +2020,15 @@ impl YoinkApp {
                                         .color(pal.text_secondary),
                                 );
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if pal_icon_button(ui, pal, Icon::Close, "Close  Esc").clicked() {
-                                    actions.push(Action::CloseSettings);
-                                }
-                            });
+                            // Only inside the capture overlay, where there is no
+                            // title bar: a dialog window already has its own close.
+                            if !in_window {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                    if pal_icon_button(ui, pal, Icon::Close, "Close  Esc").clicked() {
+                                        actions.push(Action::CloseSettings);
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(8.0);
 
@@ -2383,7 +2390,8 @@ impl YoinkApp {
                                 ui.label(RichText::new(sub).size(13.0).color(pal.text_secondary));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if !matches!(upd, UpdateUi::Restarting | UpdateUi::Downloading { .. })
+                                if !in_window
+                                    && !matches!(upd, UpdateUi::Restarting | UpdateUi::Downloading { .. })
                                     && pal_icon_button(ui, pal, Icon::Close, "Close  Esc").clicked()
                                 {
                                     actions.push(Action::CloseUpdateDialog);
@@ -2812,7 +2820,7 @@ impl YoinkApp {
                     self.palette_open = false;
                     self.hotkey_error = None;
                     self.recording_hotkey = false;
-                    self.open_dialog_window(ctx, Vec2::new(600.0, 640.0));
+                    self.open_dialog_window(ctx, Vec2::new(600.0, 640.0), "Settings");
                 }
                 MENU_FORGET_KEY => {
                     self.api_key = None;
@@ -2824,7 +2832,7 @@ impl YoinkApp {
                     self.settings_open = false;
                     self.palette_open = false;
                     self.update_dialog = true;
-                    self.open_dialog_window(ctx, Vec2::new(520.0, 340.0));
+                    self.open_dialog_window(ctx, Vec2::new(520.0, 340.0), "Software update");
                     if matches!(self.update, UpdateUi::Idle | UpdateUi::Error(_)) {
                         self.start_update_check(ctx, true);
                     }
@@ -4183,13 +4191,13 @@ impl eframe::App for YoinkApp {
         self.poll_hooks(ctx);
         if std::mem::take(&mut self.open_update_on_start) {
             self.update_dialog = true;
-            self.open_dialog_window(ctx, Vec2::new(520.0, 340.0));
+            self.open_dialog_window(ctx, Vec2::new(520.0, 340.0), "Software update");
             self.start_update_check(ctx, true);
         }
         if std::mem::take(&mut self.open_settings_on_start) {
             self.refresh_startup_state();
             self.settings_open = true;
-            self.open_dialog_window(ctx, Vec2::new(600.0, 640.0));
+            self.open_dialog_window(ctx, Vec2::new(600.0, 640.0), "Settings");
         }
         if self.pending_show {
             if let Some(cap) = &self.capture {
