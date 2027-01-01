@@ -194,7 +194,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.13', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.14', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -245,7 +245,7 @@ async function runTheme(qaExt, port, theme) {
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
     const footerVersion = await popup.textContent('#appVersion');
-    check(/^v1\.1\.13 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
+    check(/^v1\.1\.14 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
 
     // ---- Key dialog layout inside the popup window ----
     await popup.click('#btnKey');
@@ -391,16 +391,36 @@ async function runTheme(qaExt, port, theme) {
       return { top: Math.round(r.top), visible: r.top >= -1 && r.bottom > 0, scrolled: window.scrollY };
     });
     check(sticky.visible && sticky.top === 0, `[${theme}] toolbar stays stuck to the top on a long screenshot`, JSON.stringify(sticky));
-    const rail = await resultPage.evaluate(() => {
+    // Every toolbar action — the capture buttons and the annotation group — must
+    // stay in view and clickable while scrolled deep into a long screenshot.
+    const toolbarOnScroll = await resultPage.evaluate(() => {
       window.scrollTo(0, 1400);
-      const el = document.getElementById('sideRail');
-      const r = el.getBoundingClientRect();
-      return { shown: el.classList.contains('show'), inView: r.top >= 0 && r.bottom <= window.innerHeight, right: Math.round(window.innerWidth - r.right) };
+      const ids = ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload', 'btnPen', 'btnLine', 'btnArrow', 'btnRect', 'btnText', 'btnInk', 'btnUndo', 'btnKey', 'btnClose'];
+      const actions = ids.map((id) => {
+        const el = document.getElementById(id);
+        const b = el.getBoundingClientRect();
+        const inView = b.width > 0 && b.top >= 0 && b.left >= 0 && b.bottom <= window.innerHeight && b.right <= window.innerWidth;
+        const hitEl = inView ? document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) : null;
+        const hit = !!hitEl && (hitEl === el || el.contains(hitEl));
+        // Undo waits for the first mark, so only its reachability is checked here.
+        return { id, inView, hit, ok: inView && hit && (id === 'btnUndo' || !el.disabled) };
+      });
+      return { scrolled: window.scrollY, actions, bad: actions.filter((a) => !a.ok).map((a) => a.id) };
     });
-    check(rail.shown && rail.inView, `[${theme}] floating tool rail stays visible while scrolling a long screenshot`, JSON.stringify(rail));
-    await resultPage.screenshot({ path: path.join(OUT, `result-rail-${theme}.png`) });
-    const railEnabled = await resultPage.evaluate(() => !document.getElementById('railUpload').disabled && !document.getElementById('railCrop').disabled);
-    check(railEnabled, `[${theme}] rail buttons are enabled with the toolbar`, String(railEnabled));
+    check(toolbarOnScroll.scrolled > 0 && toolbarOnScroll.bad.length === 0,
+      `[${theme}] every toolbar action stays reachable while scrolled on a long screenshot`,
+      `scrollY=${toolbarOnScroll.scrolled} not reachable: [${toolbarOnScroll.bad.join(', ')}]`);
+    const noRail = await resultPage.evaluate(() => ({
+      railNodes: document.querySelectorAll('.side-rail, #sideRail, [id^="rail"], [class*="rail"]').length,
+      fixedRight: [...document.querySelectorAll('body *')].filter((el) => {
+        const cs = getComputedStyle(el);
+        if (cs.position !== 'fixed' && cs.position !== 'sticky') return false;
+        const b = el.getBoundingClientRect();
+        return b.width > 0 && b.width < 120 && b.height > 200 && b.right > window.innerWidth - 80;
+      }).length,
+    }));
+    check(noRail.railNodes === 0 && noRail.fixedRight === 0,
+      `[${theme}] no floating side rail on the result page`, JSON.stringify(noRail));
     await resultPage.evaluate(() => window.scrollTo(0, 0));
 
     // A long page title must truncate, never widen the header.
@@ -572,13 +592,16 @@ async function runTheme(qaExt, port, theme) {
         return { hits, alpha, w: c.width, h: c.height };
       }, { region, color, tol });
 
-    const railToolsReady = await resultPage.evaluate(() => {
-      const ids = ['railPen', 'railLine', 'railArrow', 'railRect', 'railText', 'railInk', 'btnPen', 'btnLine', 'btnArrow', 'btnRect', 'btnText', 'btnInk'];
-      const undoIds = ['railUndo', 'btnUndo'];
-      return ids.every((id) => { const el = document.getElementById(id); return el && !el.disabled; })
-        && undoIds.every((id) => { const el = document.getElementById(id); return el && el.disabled; });
+    const toolbarToolsReady = await resultPage.evaluate(() => {
+      const ids = ['btnPen', 'btnLine', 'btnArrow', 'btnRect', 'btnText', 'btnInk'];
+      const undoId = 'btnUndo';
+      const ready = ids.every((id) => { const el = document.getElementById(id); return el && !el.disabled; });
+      const undoWaiting = !!document.getElementById(undoId) && document.getElementById(undoId).disabled;
+      const group = document.querySelectorAll('.toolbar [data-tool], .toolbar [data-ink-btn], .toolbar [data-undo]').length;
+      return { ready, undoWaiting, group };
     });
-    check(railToolsReady, `[${theme}] toolbar and rail carry the annotation group enabled (Undo waits for a mark)`, String(railToolsReady));
+    check(toolbarToolsReady.ready && toolbarToolsReady.undoWaiting && toolbarToolsReady.group === 7,
+      `[${theme}] toolbar carries the whole annotation group enabled (Undo waits for a mark)`, JSON.stringify(toolbarToolsReady));
 
     // Ink palette: 8 inks, pick Blue so the mark contrasts with the red band.
     await resultPage.click('#btnInk');

@@ -57,22 +57,11 @@ async function imageFromDataUrl(dataUrl) {
 }
 
 function setEnabled(enabled) {
-  for (const id of ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload', 'railCrop', 'railCopy', 'railSave', 'railUpload']) {
+  for (const id of ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload']) {
     $(id).disabled = !enabled;
   }
   syncAnnotUI();
 }
-
-/** The floating rail answers "is the screenshot taller than the window?" */
-function refreshSideRail() {
-  const rail = $('sideRail');
-  if (!rail) return;
-  const tall = document.documentElement.scrollHeight > window.innerHeight + 120;
-  const cropping = $('cropOverlay') && !$('cropOverlay').classList.contains('hidden');
-  rail.classList.toggle('show', tall && !cropping && !$('previewWrap').classList.contains('hidden'));
-}
-window.addEventListener('scroll', refreshSideRail, { passive: true });
-window.addEventListener('resize', refreshSideRail);
 
 async function init() {
   const id = new URLSearchParams(location.search).get('id') || '';
@@ -116,7 +105,6 @@ async function init() {
   $('previewWrap').classList.remove('hidden');
   setEnabled(true);
   renderOverlay();
-  refreshSideRail();
 }
 
 // ---- Crop ------------------------------------------------------------------
@@ -182,7 +170,6 @@ function startCrop() {
   document.body.classList.add('cropping');
   setEnabled(false);
   $('btnCrop').disabled = true;
-  refreshSideRail();
   paintCrop();
 }
 
@@ -193,7 +180,6 @@ function endCrop() {
   cropBar.classList.add('hidden');
   document.body.classList.remove('cropping');
   setEnabled(true);
-  refreshSideRail();
 }
 
 function updateShot() {
@@ -516,15 +502,8 @@ function openPalette(trigger) {
   const r = trigger.getBoundingClientRect();
   const pw = paletteEl.offsetWidth;
   const ph = paletteEl.offsetHeight;
-  let left;
-  let top;
-  if (trigger.closest('.side-rail')) {
-    left = r.left - pw - 8;
-    top = r.top + r.height / 2 - ph / 2;
-  } else {
-    left = r.left + r.width / 2 - pw / 2;
-    top = r.bottom + 6;
-  }
+  let left = r.left + r.width / 2 - pw / 2;
+  let top = r.bottom + 6;
   left = Math.max(8, Math.min(window.innerWidth - pw - 8, left));
   top = Math.max(8, Math.min(window.innerHeight - ph - 8, top));
   paletteEl.style.left = left + 'px';
@@ -854,11 +833,6 @@ $('btnCropReset').addEventListener('click', resetCrop);
 $('btnCopy').addEventListener('click', copyImage);
 $('btnSave').addEventListener('click', savePng);
 $('btnUpload').addEventListener('click', onUploadClicked);
-// Floating rail mirrors the toolbar for long screenshots.
-$('railCrop').addEventListener('click', startCrop);
-$('railCopy').addEventListener('click', copyImage);
-$('railSave').addEventListener('click', savePng);
-$('railUpload').addEventListener('click', onUploadClicked);
 $('btnKey').addEventListener('click', () => openKeyDialog({ onRemoved: () => toast('imgbb key removed') }));
 $('btnClose').addEventListener('click', () => window.close());
 $('modalCancel').addEventListener('click', () => {

@@ -29,27 +29,6 @@
       font-size: 12px; font-weight: 600; color: var(--text-secondary);
     }
     .grow { flex: 1; }
-    /* Floating tool rail for long screenshots: stays on screen while you scroll
-       the preview, so Crop / Copy / Save / Upload are always one click away. */
-    .side-rail {
-      position: fixed; right: 18px; top: 50%; transform: translateY(-50%);
-      display: none; flex-direction: column; gap: 6px; padding: 8px;
-      background: var(--surface); border: 1px solid var(--border-emphasized);
-      border-radius: var(--radius-container); box-shadow: var(--shadow-high); z-index: 30;
-    }
-    .side-rail.show { display: flex; }
-    .side-rail { overflow-y: auto; max-height: calc(100vh - 24px); }
-    .side-rail .rail-sep { height: 1px; background: var(--border-emphasized); margin: 2px 4px; flex: none; }
-    .side-rail .rail-btn {
-      width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
-      border-radius: var(--radius-element); border: 1px solid var(--border-control);
-      background: var(--surface); color: var(--text-primary); cursor: pointer;
-    }
-    .side-rail .rail-btn:hover { background: var(--muted); }
-    .side-rail .rail-btn:disabled { opacity: 0.45; cursor: default; }
-    .side-rail .rail-btn.rail-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    .side-rail .rail-btn.tool-active { background: var(--accent-muted); border-color: var(--accent); color: var(--text-accent); }
-    .side-rail .rail-btn svg { width: 18px; height: 18px; }
     .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .toolbar svg { width: 16px; height: 16px; }
     .toolbar .tool-sep { width: 1px; height: 24px; background: var(--border-emphasized); flex: none; }
@@ -213,43 +192,6 @@
       </button>
     </div>
   </header>
-
-  <nav class="side-rail" id="sideRail" aria-label="Screenshot tools">
-    <button id="railCrop" class="rail-btn" type="button" disabled title="Crop the screenshot (C)" aria-label="Crop">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v16h16M2 6h16v16" /></svg>
-    </button>
-    <button id="railCopy" class="rail-btn" type="button" disabled title="Copy the image to the clipboard" aria-label="Copy image">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>
-    </button>
-    <button id="railSave" class="rail-btn" type="button" disabled title="Save as PNG" aria-label="Save PNG">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 11l5 5 5-5M5 21h14" /></svg>
-    </button>
-    <button id="railUpload" class="rail-btn rail-primary" type="button" disabled title="Upload to imgbb and copy the link" aria-label="Upload to imgbb">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" /></svg>
-    </button>
-    <span class="rail-sep" aria-hidden="true"></span>
-    <button id="railPen" class="rail-btn" data-tool="pen" type="button" disabled title="Pen (1)" aria-label="Pen" aria-pressed="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4.5-1.1L19.6 7.8a2.1 2.1 0 0 0-3-3L5.5 15.9 4 20z" /><path d="M14.5 6.9l2.6 2.6" /></svg>
-    </button>
-    <button id="railLine" class="rail-btn" data-tool="line" type="button" disabled title="Line (2)" aria-label="Line" aria-pressed="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5" /></svg>
-    </button>
-    <button id="railArrow" class="rail-btn" data-tool="arrow" type="button" disabled title="Arrow (3)" aria-label="Arrow" aria-pressed="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5" /><path d="M11 5h8v8" /></svg>
-    </button>
-    <button id="railRect" class="rail-btn" data-tool="rect" type="button" disabled title="Rectangle (4)" aria-label="Rectangle" aria-pressed="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="2" /></svg>
-    </button>
-    <button id="railText" class="rail-btn" data-tool="text" type="button" disabled title="Text (5)" aria-label="Text" aria-pressed="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7V4h14v3" /><path d="M12 4v16" /><path d="M9 20h6" /></svg>
-    </button>
-    <button id="railInk" class="rail-btn" data-ink-btn type="button" disabled title="Ink colour" aria-label="Ink colour" aria-haspopup="true" aria-expanded="false">
-      <span class="swatch-dot" data-swatch-dot></span>
-    </button>
-    <button id="railUndo" class="rail-btn" data-undo type="button" disabled title="Undo (Ctrl+Z)" aria-label="Undo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5" /><path d="M4 9h10a5 5 0 0 1 0 10h-3" /></svg>
-    </button>
-  </nav>
 
   <main>
     <div id="loading" class="center-state">
