@@ -29,6 +29,24 @@
       font-size: 12px; font-weight: 600; color: var(--text-secondary);
     }
     .grow { flex: 1; }
+    /* Floating tool rail for long screenshots: stays on screen while you scroll
+       the preview, so Crop / Copy / Save / Upload are always one click away. */
+    .side-rail {
+      position: fixed; right: 18px; top: 50%; transform: translateY(-50%);
+      display: none; flex-direction: column; gap: 6px; padding: 8px;
+      background: var(--surface); border: 1px solid var(--border-emphasized);
+      border-radius: var(--radius-container); box-shadow: var(--shadow-high); z-index: 30;
+    }
+    .side-rail.show { display: flex; }
+    .side-rail .rail-btn {
+      width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+      border-radius: var(--radius-element); border: 1px solid var(--border-control);
+      background: var(--surface); color: var(--text-primary); cursor: pointer;
+    }
+    .side-rail .rail-btn:hover { background: var(--muted); }
+    .side-rail .rail-btn:disabled { opacity: 0.45; cursor: default; }
+    .side-rail .rail-btn.rail-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .side-rail .rail-btn svg { width: 18px; height: 18px; }
     .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .toolbar svg { width: 16px; height: 16px; }
     main { flex: 1; padding: 20px; display: flex; justify-content: center; }
@@ -133,6 +151,21 @@
       </button>
     </div>
   </header>
+
+  <nav class="side-rail" id="sideRail" aria-label="Screenshot tools">
+    <button id="railCrop" class="rail-btn" type="button" disabled title="Crop the screenshot (C)" aria-label="Crop">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v16h16M2 6h16v16" /></svg>
+    </button>
+    <button id="railCopy" class="rail-btn" type="button" disabled title="Copy the image to the clipboard" aria-label="Copy image">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>
+    </button>
+    <button id="railSave" class="rail-btn" type="button" disabled title="Save as PNG" aria-label="Save PNG">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 11l5 5 5-5M5 21h14" /></svg>
+    </button>
+    <button id="railUpload" class="rail-btn rail-primary" type="button" disabled title="Upload to imgbb and copy the link" aria-label="Upload to imgbb">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" /></svg>
+    </button>
+  </nav>
 
   <main>
     <div id="loading" class="center-state">

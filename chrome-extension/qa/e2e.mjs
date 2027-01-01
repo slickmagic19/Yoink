@@ -194,7 +194,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.11', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.12', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -245,7 +245,7 @@ async function runTheme(qaExt, port, theme) {
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
     const footerVersion = await popup.textContent('#appVersion');
-    check(/^v1\.1\.11 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
+    check(/^v1\.1\.12 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
 
     // ---- Key dialog layout inside the popup window ----
     await popup.click('#btnKey');
@@ -384,6 +384,24 @@ async function runTheme(qaExt, port, theme) {
 
     await resultPage.waitForTimeout(200);
     await resultPage.screenshot({ path: path.join(OUT, `result-${theme}.png`) });
+    const sticky = await resultPage.evaluate(() => {
+      window.scrollTo(0, 900);
+      const bar = document.querySelector('.topbar');
+      const r = bar.getBoundingClientRect();
+      return { top: Math.round(r.top), visible: r.top >= -1 && r.bottom > 0, scrolled: window.scrollY };
+    });
+    check(sticky.visible && sticky.top === 0, `[${theme}] toolbar stays stuck to the top on a long screenshot`, JSON.stringify(sticky));
+    const rail = await resultPage.evaluate(() => {
+      window.scrollTo(0, 1400);
+      const el = document.getElementById('sideRail');
+      const r = el.getBoundingClientRect();
+      return { shown: el.classList.contains('show'), inView: r.top >= 0 && r.bottom <= window.innerHeight, right: Math.round(window.innerWidth - r.right) };
+    });
+    check(rail.shown && rail.inView, `[${theme}] floating tool rail stays visible while scrolling a long screenshot`, JSON.stringify(rail));
+    await resultPage.screenshot({ path: path.join(OUT, `result-rail-${theme}.png`) });
+    const railEnabled = await resultPage.evaluate(() => !document.getElementById('railUpload').disabled && !document.getElementById('railCrop').disabled);
+    check(railEnabled, `[${theme}] rail buttons are enabled with the toolbar`, String(railEnabled));
+    await resultPage.evaluate(() => window.scrollTo(0, 0));
 
     // A long page title must truncate, never widen the header.
     const trunc = await resultPage.evaluate(() => {

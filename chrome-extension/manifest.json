@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Yoink \u2014 Full Page Screenshot",
   "short_name": "Yoink",
-  "version": "1.1.11",
+  "version": "1.1.12",
   "description": "Capture a full-page screenshot, copy or save it, or upload it to imgbb in one click.",
   "minimum_chrome_version": "116",
   "action": {

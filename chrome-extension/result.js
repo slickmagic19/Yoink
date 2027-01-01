@@ -51,8 +51,21 @@ async function imageFromDataUrl(dataUrl) {
 }
 
 function setEnabled(enabled) {
-  for (const id of ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload']) $(id).disabled = !enabled;
+  for (const id of ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload', 'railCrop', 'railCopy', 'railSave', 'railUpload']) {
+    $(id).disabled = !enabled;
+  }
 }
+
+/** The floating rail answers "is the screenshot taller than the window?" */
+function refreshSideRail() {
+  const rail = $('sideRail');
+  if (!rail) return;
+  const tall = document.documentElement.scrollHeight > window.innerHeight + 120;
+  const cropping = $('cropOverlay') && !$('cropOverlay').classList.contains('hidden');
+  rail.classList.toggle('show', tall && !cropping && !$('previewWrap').classList.contains('hidden'));
+}
+window.addEventListener('scroll', refreshSideRail, { passive: true });
+window.addEventListener('resize', refreshSideRail);
 
 async function init() {
   const id = new URLSearchParams(location.search).get('id') || '';
@@ -91,6 +104,7 @@ async function init() {
   $('loading').classList.add('hidden');
   $('previewWrap').classList.remove('hidden');
   setEnabled(true);
+  refreshSideRail();
 }
 
 // ---- Crop ------------------------------------------------------------------
@@ -408,6 +422,11 @@ $('btnCropReset').addEventListener('click', resetCrop);
 $('btnCopy').addEventListener('click', copyImage);
 $('btnSave').addEventListener('click', savePng);
 $('btnUpload').addEventListener('click', onUploadClicked);
+// Floating rail mirrors the toolbar for long screenshots.
+$('railCrop').addEventListener('click', startCrop);
+$('railCopy').addEventListener('click', copyImage);
+$('railSave').addEventListener('click', savePng);
+$('railUpload').addEventListener('click', onUploadClicked);
 $('btnKey').addEventListener('click', () => openKeyDialog({ onRemoved: () => toast('imgbb key removed') }));
 $('btnClose').addEventListener('click', () => window.close());
 $('modalCancel').addEventListener('click', () => {
