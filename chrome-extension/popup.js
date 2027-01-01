@@ -3,6 +3,13 @@
 
 import { stitchCapture } from './capture.js';
 import { getStoredKey, openKeyDialog } from './keydialog.js';
+import {
+  applyUpdate,
+  checkForUpdateThrottled,
+  ensureWritePermission,
+  loadDirHandle,
+  pickExtensionFolder,
+} from './updater.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -134,3 +141,51 @@ $('btnKey').addEventListener('click', () => {
 });
 
 refreshKeyStatus();
+
+// ---- Self-update ----------------------------------------------------------
+// Chrome never updates an unpacked extension on its own, so the popup checks
+// GitHub and, with one click, writes the new build straight into the folder you
+// linked the first time and reloads itself.
+const updateBar = $('updateBar');
+const updateText = $('updateText');
+const btnUpdate = $('btnUpdate');
+let pendingUpdate = null;
+
+async function refreshUpdate() {
+  try {
+    const latest = await checkForUpdateThrottled();
+    pendingUpdate = latest || null;
+    if (latest) {
+      updateText.textContent = `Update v${latest.version} is available`;
+      updateBar.classList.remove('hidden');
+    } else {
+      updateBar.classList.add('hidden');
+    }
+  } catch {
+    updateBar.classList.add('hidden');
+  }
+}
+
+btnUpdate.addEventListener('click', async () => {
+  if (!pendingUpdate || btnUpdate.disabled) return;
+  btnUpdate.disabled = true;
+  updateText.textContent = 'Updating…';
+  try {
+    let handle = await loadDirHandle();
+    if (!handle) {
+      handle = await pickExtensionFolder();
+    } else if (!(await ensureWritePermission(handle))) {
+      updateText.textContent = 'Allow folder access, then click Update again';
+      btnUpdate.disabled = false;
+      return;
+    }
+    const files = await applyUpdate(pendingUpdate, handle);
+    updateText.textContent = `Updated ${files} files — reloading…`;
+    setTimeout(() => chrome.runtime.reload(), 700);
+  } catch (err) {
+    updateText.textContent = 'Update failed: ' + (err && err.message ? err.message : err);
+    btnUpdate.disabled = false;
+  }
+});
+
+refreshUpdate();

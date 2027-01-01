@@ -64,6 +64,23 @@ function startServers() {
         res.end();
         return;
       }
+      if (req.url === '/feed.atom') {
+        res.writeHead(200, { 'Content-Type': 'application/atom+xml; charset=utf-8' });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/extension-v9.9.9</id>
+    <link rel="alternate" type="text/html" href="https://github.com/slickmagic19/Yoink/releases/tag/extension-v9.9.9"/>
+    <title>Yoink for Chrome v9.9.9</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.2.14</id>
+    <link rel="alternate" type="text/html" href="https://github.com/slickmagic19/Yoink/releases/tag/v1.2.14"/>
+    <title>Yoink v1.2.14</title>
+  </entry>
+</feed>`);
+        return;
+      }
       if (req.url === '/' || req.url.startsWith('/test.html')) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(testHtml);
@@ -132,7 +149,7 @@ function chromeExe() {
 
 function makeQaCopy() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoink-ext-qa-'));
-  const items = ['manifest.json', 'background.js', 'content.js', 'capture.js', 'keydialog.js', 'popup.html', 'popup.js', 'result.html', 'result.js', 'theme.css', 'icons'];
+  const items = ['manifest.json', 'background.js', 'content.js', 'capture.js', 'keydialog.js', 'popup.html', 'popup.js', 'result.html', 'result.js', 'theme.css', 'updater.js', 'icons'];
   for (const item of items) fs.cpSync(path.join(EXT, item), path.join(dir, item), { recursive: true });
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   manifest.host_permissions = [...manifest.host_permissions, '<all_urls>'];
@@ -177,12 +194,15 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.4', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.5', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
-    check(JSON.stringify(manifest.host_permissions) === JSON.stringify(['https://api.imgbb.com/*']),
-      'shipped host permission limited to imgbb', JSON.stringify(manifest.host_permissions));
+    check(
+      JSON.stringify(manifest.host_permissions) === JSON.stringify(['https://api.imgbb.com/*', 'https://github.com/*']),
+      'shipped host permissions limited to imgbb + github (update check)',
+      JSON.stringify(manifest.host_permissions),
+    );
     check(manifest.background?.service_worker === 'background.js', 'background service worker registered');
 
     const extId = new URL(sw.url()).host;
@@ -245,6 +265,23 @@ async function runTheme(qaExt, port, theme) {
     check(keyLayout.modalInside && keyLayout.scrollable, `[${theme}] popup key dialog fits the popup window`, JSON.stringify(keyLayout));
     await popup.keyboard.press('Escape');
     await popup.waitForTimeout(150);
+
+    // ---- Self-update banner (feed override points at the local atom feed) ----
+    await popup.evaluate(async (feed) => {
+      await chrome.storage.local.set({ yoinkUpdateFeed: feed, yoinkUpdateState: null });
+    }, `http://127.0.0.1:${port}/feed.atom`);
+    await popup.reload();
+    await popup.waitForTimeout(600);
+    const updateVisible = await popup.isVisible('#updateBar');
+    const updateLabel = updateVisible ? await popup.textContent('#updateText') : '';
+    check(updateVisible && /v9\.9\.9/.test(updateLabel || ''), `[${theme}] update banner offers the newer release`, updateLabel);
+    await popup.screenshot({ path: path.join(OUT, `popup-update-${theme}.png`) });
+    // Back to a quiet state so the capture flow below starts clean.
+    await popup.evaluate(async () => {
+      await chrome.storage.local.remove(['yoinkUpdateFeed', 'yoinkUpdateState']);
+    });
+    await popup.reload();
+    await popup.waitForTimeout(300);
 
     // Point the upload at the local mock imgbb endpoint (QA override).
     await popup.evaluate(async (endpoint) => {

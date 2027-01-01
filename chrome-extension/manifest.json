@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "Yoink — Full Page Screenshot",
+  "name": "Yoink \u2014 Full Page Screenshot",
   "short_name": "Yoink",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Capture a full-page screenshot, copy or save it, or upload it to imgbb in one click.",
   "minimum_chrome_version": "116",
   "action": {
-    "default_title": "Yoink — Full Page Screenshot",
+    "default_title": "Yoink \u2014 Full Page Screenshot",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -25,6 +25,13 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["activeTab", "scripting", "storage"],
-  "host_permissions": ["https://api.imgbb.com/*"]
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://api.imgbb.com/*",
+    "https://github.com/*"
+  ]
 }

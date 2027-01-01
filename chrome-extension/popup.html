@@ -33,6 +33,13 @@
     .error-card .d { font-size: 12px; color: var(--error-text); margin-top: 3px; }
     .key-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--text-disabled); margin-right: 4px; vertical-align: 1px; }
     .key-dot.on { background: var(--success-border); }
+    .update-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: var(--radius-element);
+      border: 1px solid var(--accent); background: var(--accent-muted);
+    }
+    .update-bar .t { font-size: 12px; font-weight: 600; line-height: 1.35; }
+    .update-bar .btn { flex: none; height: 30px; padding: 0 12px; font-size: 12px; }
   </style>
 </head>
 <body>
@@ -56,6 +63,11 @@
         </svg>
       </button>
     </header>
+
+    <div id="updateBar" class="update-bar hidden">
+      <span class="t" id="updateText">Update available</span>
+      <button id="btnUpdate" class="btn btn-primary" type="button">Update</button>
+    </div>
 
     <div id="stateIdle" class="actions">
       <button id="btnFull" class="btn btn-primary btn-block capture-btn">
