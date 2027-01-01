@@ -87,6 +87,9 @@ async function captureTab({ tabId, windowId, mode }) {
   const tiles = [];
   try {
     if (full && positions.length > 1) {
+      // Scrollbars are browser chrome, not page content: hide them so tiles do
+      // not bake a grey gutter (or a stray horizontal scrollbar) into the image.
+      await chrome.tabs.sendMessage(tabId, { type: 'yoink-hide-scrollbars' }).catch(() => {});
       // Freeze fixed/sticky chrome before the first tile so it is captured once,
       // at its real place, and never repeats down the stitched page.
       await chrome.tabs.sendMessage(tabId, { type: 'yoink-freeze-fixed' }).catch(() => {});

@@ -6,6 +6,8 @@
 
   /** @type {{el: HTMLElement, style: string | null}[]} */
   let frozen = [];
+  /** @type {HTMLStyleElement | null} */
+  let scrollbarStyle = null;
 
   const settle = () =>
     new Promise((resolve) => {
@@ -78,6 +80,22 @@
       return;
     }
 
+    // Scrollbars are browser chrome, not page content: hide them for the shot
+    // (GoFullPage does the same) so the stitched image has no grey gutters and
+    // no stray horizontal scrollbar on tiles below the fold.
+    if (msg.type === 'yoink-hide-scrollbars') {
+      if (!scrollbarStyle) {
+        scrollbarStyle = document.createElement('style');
+        scrollbarStyle.id = 'yoink-hide-scrollbars';
+        scrollbarStyle.textContent =
+          '::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important}' +
+          'html,body{scrollbar-width:none !important}';
+        (document.head || document.documentElement).appendChild(scrollbarStyle);
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (msg.type === 'yoink-restore') {
       for (const { el, style } of frozen) {
         el.removeAttribute('data-yoink-frozen');
@@ -85,6 +103,10 @@
         else el.setAttribute('style', style);
       }
       frozen = [];
+      if (scrollbarStyle) {
+        scrollbarStyle.remove();
+        scrollbarStyle = null;
+      }
       if (msg.originalScroll) {
         window.scrollTo(msg.originalScroll.x, msg.originalScroll.y);
       }

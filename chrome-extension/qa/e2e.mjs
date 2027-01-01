@@ -177,7 +177,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.3', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.4', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -295,7 +295,20 @@ async function runTheme(qaExt, port, theme) {
       // The fixed header should appear once at the very top, not mid-page.
       const hdr = ctx.getImageData(Math.round(c.width / 2), Math.round(16 * scale), 1, 1).data;
       const mid = ctx.getImageData(Math.round(c.width / 2), Math.round(616 * scale), 1, 1).data;
-      return { w: c.width, h: c.height, samples, pill: document.getElementById('sizePill').textContent, hdr: [hdr[0], hdr[1], hdr[2]], mid: [mid[0], mid[1], mid[2]] };
+      // Right edge of the first band + bottom-right of the first tile: a browser
+      // scrollbar would show up here as a grey gutter.
+      const edge = ctx.getImageData(c.width - 3, Math.round((bands[0].h / 2) * scale), 1, 1).data;
+      const corner = ctx.getImageData(c.width - 3, Math.round(bands[0].h * scale) - 4, 1, 1).data;
+      return {
+        w: c.width,
+        h: c.height,
+        samples,
+        pill: document.getElementById('sizePill').textContent,
+        hdr: [hdr[0], hdr[1], hdr[2]],
+        mid: [mid[0], mid[1], mid[2]],
+        edge: [edge[0], edge[1], edge[2]],
+        corner: [corner[0], corner[1], corner[2]],
+      };
     }, BANDS);
 
     const aspect = info.w / info.h;
@@ -310,6 +323,10 @@ async function runTheme(qaExt, port, theme) {
     check(info.hdr.every((v) => v < 40), `[${theme}] fixed header captured at the top`, `rgb(${info.hdr.join(',')})`);
     check(Math.abs(info.mid[0] - BANDS[0].rgb[0]) + Math.abs(info.mid[1] - BANDS[0].rgb[1]) + Math.abs(info.mid[2] - BANDS[0].rgb[2]) < 30,
       `[${theme}] fixed header does not repeat on lower tiles`, `rgb(${info.mid.join(',')}) at CSS y=616`);
+    const nearBand = (c) => Math.abs(c[0] - BANDS[0].rgb[0]) + Math.abs(c[1] - BANDS[0].rgb[1]) + Math.abs(c[2] - BANDS[0].rgb[2]) < 30;
+    check(nearBand(info.edge) && nearBand(info.corner),
+      `[${theme}] no scrollbar gutter in the stitched image`,
+      `right edge rgb(${info.edge.join(',')}), tile corner rgb(${info.corner.join(',')})`);
 
     const scrollY = await testPage.evaluate(() => window.scrollY);
     check(scrollY === 0, `[${theme}] source page scroll restored`, `scrollY=${scrollY}`);
