@@ -18,6 +18,12 @@ const state = {
   result: null,
   canvas: null,
   originalCanvas: null,
+  baseCanvas: null,
+  cropOffset: { x: 0, y: 0 },
+  annotations: [],
+  tool: null,
+  ink: '#E3193B',
+  text: null,
   cropped: false,
   uploading: false,
   cancelled: false,
@@ -54,6 +60,7 @@ function setEnabled(enabled) {
   for (const id of ['btnCrop', 'btnCopy', 'btnSave', 'btnUpload', 'railCrop', 'railCopy', 'railSave', 'railUpload']) {
     $(id).disabled = !enabled;
   }
+  syncAnnotUI();
 }
 
 /** The floating rail answers "is the screenshot taller than the window?" */
@@ -94,16 +101,21 @@ async function init() {
   document.title = `Yoink — ${result.title || 'Screenshot'}`;
 
   try {
-    state.canvas = await imageFromDataUrl(result.dataUrl);
+    const imgCanvas = await imageFromDataUrl(result.dataUrl);
+    state.originalCanvas = imgCanvas;
+    state.baseCanvas = imgCanvas;
+    state.canvas = imgCanvas;
   } catch {
     $('loading').classList.add('hidden');
     $('expired').classList.remove('hidden');
     return;
   }
-  state.originalCanvas = state.canvas;
+  state.annotations = [];
+  state.cropOffset = { x: 0, y: 0 };
   $('loading').classList.add('hidden');
   $('previewWrap').classList.remove('hidden');
   setEnabled(true);
+  renderOverlay();
   refreshSideRail();
 }
 
@@ -170,6 +182,7 @@ function startCrop() {
   document.body.classList.add('cropping');
   setEnabled(false);
   $('btnCrop').disabled = true;
+  refreshSideRail();
   paintCrop();
 }
 
@@ -180,26 +193,34 @@ function endCrop() {
   cropBar.classList.add('hidden');
   document.body.classList.remove('cropping');
   setEnabled(true);
+  refreshSideRail();
 }
 
 function updateShot() {
-  $('shot').src = state.canvas.toDataURL('image/png');
-  $('sizePill').textContent = `${state.canvas.width} × ${state.canvas.height} px`;
+  if (!state.baseCanvas) return;
+  $('shot').src = state.baseCanvas.toDataURL('image/png');
+  $('sizePill').textContent = `${state.baseCanvas.width} × ${state.baseCanvas.height} px`;
+  renderOverlay();
+  renderExport();
 }
 
 function applyCrop() {
   if (!crop.active || !crop.rect || crop.rect.w < 6 || crop.rect.h < 6) return;
   const { sx, sy } = scaleToNatural();
   const r = crop.rect;
-  const cx = Math.max(0, Math.min(state.canvas.width - 1, Math.round(r.x * sx)));
-  const cy = Math.max(0, Math.min(state.canvas.height - 1, Math.round(r.y * sy)));
-  const cw = Math.max(1, Math.min(state.canvas.width - cx, Math.round(r.w * sx)));
-  const ch = Math.max(1, Math.min(state.canvas.height - cy, Math.round(r.h * sy)));
+  const base = state.baseCanvas;
+  const cx = Math.max(0, Math.min(base.width - 1, Math.round(r.x * sx)));
+  const cy = Math.max(0, Math.min(base.height - 1, Math.round(r.y * sy)));
+  const cw = Math.max(1, Math.min(base.width - cx, Math.round(r.w * sx)));
+  const ch = Math.max(1, Math.min(base.height - cy, Math.round(r.h * sy)));
   const out = document.createElement('canvas');
   out.width = cw;
   out.height = ch;
-  out.getContext('2d').drawImage(state.canvas, cx, cy, cw, ch, 0, 0, cw, ch);
-  state.canvas = out;
+  out.getContext('2d').drawImage(base, cx, cy, cw, ch, 0, 0, cw, ch);
+  state.baseCanvas = out;
+  // Keep the annotations already drawn, re-based on the cropped image.
+  state.cropOffset = { x: state.cropOffset.x + cx, y: state.cropOffset.y + cy };
+  state.annotations = state.annotations.map((a) => translateAnnotation(a, -cx, -cy));
   state.cropped = true;
   $('cropNote').textContent = `Cropped to ${cw} × ${ch} px — copy, save and upload use the cropped image.`;
   endCrop();
@@ -210,7 +231,10 @@ function applyCrop() {
 
 function resetCrop() {
   if (!state.originalCanvas) return;
-  state.canvas = state.originalCanvas;
+  const off = state.cropOffset;
+  state.baseCanvas = state.originalCanvas;
+  state.cropOffset = { x: 0, y: 0 };
+  state.annotations = state.annotations.map((a) => translateAnnotation(a, off.x, off.y));
   state.cropped = false;
   cropDoneBar.classList.add('hidden');
   updateShot();
@@ -282,6 +306,414 @@ const endCropPointer = () => {
 };
 overlay.addEventListener('pointerup', endCropPointer);
 overlay.addEventListener('pointercancel', endCropPointer);
+
+// ---- Annotations -----------------------------------------------------------
+// The desktop app's capture tools: pen, line, arrow, rectangle and text in the
+// same eight inks, drawn in image pixels so Copy / Save / Upload bake them in.
+
+const INKS = [
+  ['Red', '#E3193B'],
+  ['Orange', '#F97316'],
+  ['Yellow', '#F5C400'],
+  ['Green', '#0D8626'],
+  ['Blue', '#0064E0'],
+  ['Purple', '#7C3AED'],
+  ['Black', '#0A1317'],
+  ['White', '#FFFFFF'],
+];
+const TEXT_FONT = '"Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
+const TOOL_KEYS = { '1': 'pen', '2': 'line', '3': 'arrow', '4': 'rect', '5': 'text' };
+
+const drawLayer = $('drawLayer');
+const annotCanvas = $('annotCanvas');
+const textEditor = $('textEditor');
+const paletteEl = $('palette');
+
+state.ink = INKS[0][1];
+
+let draft = null;
+let drawStart = null;
+let paletteTrigger = null;
+
+/** Desktop stroke widths (3.5 px / 3 px) and 22 px text at the capture's pixel scale. */
+function annotScale() {
+  return window.devicePixelRatio || 1;
+}
+
+function toImagePos(e) {
+  const r = annotCanvas.getBoundingClientRect();
+  return {
+    x: ((e.clientX - r.left) / Math.max(r.width, 1)) * state.baseCanvas.width,
+    y: ((e.clientY - r.top) / Math.max(r.height, 1)) * state.baseCanvas.height,
+  };
+}
+
+function translateAnnotation(a, dx, dy) {
+  if (a.kind === 'pen') return { ...a, pts: a.pts.map((p) => ({ x: p.x + dx, y: p.y + dy })) };
+  if (a.kind === 'line' || a.kind === 'arrow') {
+    return { ...a, a: { x: a.a.x + dx, y: a.a.y + dy }, b: { x: a.b.x + dx, y: a.b.y + dy } };
+  }
+  return { ...a, x: a.x + dx, y: a.y + dy };
+}
+
+function arrowHead(a, b, width) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 0.5) return null;
+  const ux = dx / len;
+  const uy = dy / len;
+  const head = Math.min(Math.max(width * 4.6, 11), len * 0.85);
+  const sin = Math.sin(0.48);
+  const cos = Math.cos(0.48);
+  return [
+    { x: b.x + (ux * cos - uy * sin) * head, y: b.y + (ux * sin + uy * cos) * head },
+    { x: b.x + (ux * cos + uy * sin) * head, y: b.y + (-ux * sin + uy * cos) * head },
+  ];
+}
+
+function drawAnnotation(ctx, a) {
+  ctx.save();
+  if (a.kind === 'text') {
+    ctx.fillStyle = a.color;
+    ctx.font = `600 ${a.size}px ${TEXT_FONT}`;
+    ctx.textBaseline = 'top';
+    ctx.fillText(a.text, a.x, a.y);
+    ctx.restore();
+    return;
+  }
+  ctx.strokeStyle = a.color;
+  ctx.lineWidth = a.width;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (a.kind === 'pen') {
+    ctx.beginPath();
+    const pts = a.pts;
+    if (pts.length === 1) {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[0].x + 0.01, pts[0].y);
+    } else {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.stroke();
+  } else if (a.kind === 'line') {
+    ctx.beginPath();
+    ctx.moveTo(a.a.x, a.a.y);
+    ctx.lineTo(a.b.x, a.b.y);
+    ctx.stroke();
+  } else if (a.kind === 'arrow') {
+    ctx.beginPath();
+    ctx.moveTo(a.a.x, a.a.y);
+    ctx.lineTo(a.b.x, a.b.y);
+    ctx.stroke();
+    const head = arrowHead(a.a, a.b, a.width);
+    if (head) {
+      ctx.beginPath();
+      ctx.moveTo(head[0].x, head[0].y);
+      ctx.lineTo(a.b.x, a.b.y);
+      ctx.lineTo(head[1].x, head[1].y);
+      ctx.stroke();
+    }
+  } else if (a.kind === 'rect') {
+    const radius = Math.max(0, Math.min(a.width / 2 + 1.5, a.w / 2, a.h / 2));
+    ctx.beginPath();
+    ctx.roundRect(a.x, a.y, a.w, a.h, radius);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderOverlay() {
+  const base = state.baseCanvas;
+  if (!base) return;
+  if (annotCanvas.width !== base.width || annotCanvas.height !== base.height) {
+    annotCanvas.width = base.width;
+    annotCanvas.height = base.height;
+  }
+  const ctx = annotCanvas.getContext('2d');
+  ctx.clearRect(0, 0, annotCanvas.width, annotCanvas.height);
+  for (const a of state.annotations) drawAnnotation(ctx, a);
+  if (draft) drawAnnotation(ctx, draft);
+}
+
+/** The canvas that Copy, Save PNG and Upload use: base image + every annotation. */
+function renderExport() {
+  const base = state.baseCanvas;
+  if (!base) return;
+  const out = document.createElement('canvas');
+  out.width = base.width;
+  out.height = base.height;
+  const ctx = out.getContext('2d');
+  ctx.drawImage(base, 0, 0);
+  for (const a of state.annotations) drawAnnotation(ctx, a);
+  state.canvas = out;
+}
+
+function refreshAnnotations() {
+  renderOverlay();
+  renderExport();
+  syncAnnotUI();
+}
+
+function syncAnnotUI() {
+  const enabled = !!state.baseCanvas && !crop.active && !state.uploading;
+  document.querySelectorAll('[data-tool]').forEach((b) => {
+    const on = b.dataset.tool === state.tool;
+    b.classList.toggle('active', on);
+    b.classList.toggle('tool-active', on);
+    b.setAttribute('aria-pressed', String(on));
+    b.disabled = !enabled;
+  });
+  document.querySelectorAll('[data-ink-btn]').forEach((b) => {
+    b.disabled = !enabled;
+    const open = paletteTrigger === b;
+    b.classList.toggle('open', open);
+    b.setAttribute('aria-expanded', String(open));
+  });
+  document.querySelectorAll('[data-undo]').forEach((b) => {
+    b.disabled = !enabled || state.annotations.length === 0;
+  });
+  document.querySelectorAll('[data-swatch-dot]').forEach((d) => {
+    d.style.background = state.ink;
+  });
+  paletteEl.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('selected', s.dataset.ink === state.ink));
+  drawLayer.classList.toggle('active', !!state.tool && enabled);
+  drawLayer.classList.toggle('text-mode', state.tool === 'text');
+}
+
+function buildPalette() {
+  paletteEl.replaceChildren();
+  for (const [name, hex] of INKS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'swatch';
+    btn.dataset.ink = hex;
+    btn.title = name;
+    btn.setAttribute('aria-label', name);
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = hex;
+    btn.appendChild(dot);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.ink = hex;
+      if (state.text) {
+        state.text.color = hex;
+        textEditor.style.color = hex;
+        textEditor.style.borderColor = hex;
+      }
+      closePalette();
+      syncAnnotUI();
+    });
+    paletteEl.appendChild(btn);
+  }
+}
+
+function openPalette(trigger) {
+  paletteTrigger = trigger;
+  paletteEl.classList.remove('hidden');
+  const r = trigger.getBoundingClientRect();
+  const pw = paletteEl.offsetWidth;
+  const ph = paletteEl.offsetHeight;
+  let left;
+  let top;
+  if (trigger.closest('.side-rail')) {
+    left = r.left - pw - 8;
+    top = r.top + r.height / 2 - ph / 2;
+  } else {
+    left = r.left + r.width / 2 - pw / 2;
+    top = r.bottom + 6;
+  }
+  left = Math.max(8, Math.min(window.innerWidth - pw - 8, left));
+  top = Math.max(8, Math.min(window.innerHeight - ph - 8, top));
+  paletteEl.style.left = left + 'px';
+  paletteEl.style.top = top + 'px';
+  syncAnnotUI();
+}
+
+function closePalette() {
+  if (!paletteTrigger) return;
+  paletteTrigger = null;
+  paletteEl.classList.add('hidden');
+  syncAnnotUI();
+}
+
+function togglePalette(trigger) {
+  if (paletteTrigger === trigger) {
+    closePalette();
+    return;
+  }
+  closePalette();
+  openPalette(trigger);
+}
+
+function setTool(tool) {
+  state.tool = state.tool === tool ? null : tool;
+  if (state.tool !== 'text' && state.text) commitText();
+  closePalette();
+  syncAnnotUI();
+}
+
+function openTextEditor(pos) {
+  const layer = drawLayer.getBoundingClientRect();
+  const kx = layer.width / Math.max(state.baseCanvas.width, 1);
+  const size = 22 * annotScale();
+  textEditor.value = '';
+  textEditor.style.fontSize = Math.max(11, size * kx) + 'px';
+  textEditor.style.color = state.ink;
+  textEditor.style.borderColor = state.ink;
+  textEditor.style.left = Math.max(0, pos.x * kx - 4) + 'px';
+  textEditor.style.top = Math.max(0, pos.y * kx) + 'px';
+  textEditor.style.width = '72px';
+  textEditor.classList.remove('hidden');
+  state.text = { pos, color: state.ink };
+  textEditor.focus();
+  requestAnimationFrame(() => {
+    if (state.text && document.activeElement !== textEditor) textEditor.focus();
+  });
+}
+
+function commitText() {
+  const session = state.text;
+  if (!session) return;
+  state.text = null;
+  const value = textEditor.value.trim();
+  textEditor.value = '';
+  textEditor.classList.add('hidden');
+  if (document.activeElement === textEditor) textEditor.blur();
+  if (value) {
+    state.annotations.push({
+      kind: 'text',
+      x: session.pos.x,
+      y: session.pos.y,
+      text: value,
+      size: 22 * annotScale(),
+      color: session.color,
+    });
+    refreshAnnotations();
+  }
+}
+
+function cancelText() {
+  if (!state.text) return;
+  state.text = null;
+  textEditor.value = '';
+  textEditor.classList.add('hidden');
+  if (document.activeElement === textEditor) textEditor.blur();
+}
+
+function undoAnnotation() {
+  if (state.text || !state.annotations.length) return;
+  state.annotations.pop();
+  refreshAnnotations();
+}
+
+function onDrawDown(e) {
+  if (!state.tool || crop.active || state.uploading || !state.baseCanvas) return;
+  if (e.target === textEditor) return;
+  if (e.button !== 0) return;
+  if (state.text) commitText();
+  const p = toImagePos(e);
+  if (state.tool === 'text') {
+    e.preventDefault();
+    openTextEditor(p);
+    return;
+  }
+  e.preventDefault();
+  try {
+    drawLayer.setPointerCapture(e.pointerId);
+  } catch {}
+  drawStart = p;
+  const s = annotScale();
+  if (state.tool === 'pen') draft = { kind: 'pen', pts: [p], color: state.ink, width: 3.5 * s };
+  else if (state.tool === 'line') draft = { kind: 'line', a: p, b: { ...p }, color: state.ink, width: 3.5 * s };
+  else if (state.tool === 'arrow') draft = { kind: 'arrow', a: p, b: { ...p }, color: state.ink, width: 3.5 * s };
+  else if (state.tool === 'rect') draft = { kind: 'rect', x: p.x, y: p.y, w: 0, h: 0, color: state.ink, width: 3 * s };
+  renderOverlay();
+}
+
+function onDrawMove(e) {
+  if (!draft) return;
+  const p = toImagePos(e);
+  if (draft.kind === 'pen') {
+    const last = draft.pts[draft.pts.length - 1];
+    if (Math.hypot(p.x - last.x, p.y - last.y) >= 1.2 * annotScale()) draft.pts.push(p);
+  } else if (draft.kind === 'line' || draft.kind === 'arrow') {
+    draft.b = p;
+  } else if (draft.kind === 'rect') {
+    draft.x = Math.min(drawStart.x, p.x);
+    draft.y = Math.min(drawStart.y, p.y);
+    draft.w = Math.abs(p.x - drawStart.x);
+    draft.h = Math.abs(p.y - drawStart.y);
+  }
+  renderOverlay();
+}
+
+function onDrawUp() {
+  const d = draft;
+  draft = null;
+  if (!d) return;
+  let keep = false;
+  if (d.kind === 'pen') {
+    let len = 0;
+    for (let i = 1; i < d.pts.length; i++) len += Math.hypot(d.pts[i].x - d.pts[i - 1].x, d.pts[i].y - d.pts[i - 1].y);
+    keep = d.pts.length >= 2 && len > 2;
+  } else if (d.kind === 'line' || d.kind === 'arrow') {
+    keep = Math.hypot(d.b.x - d.a.x, d.b.y - d.a.y) > 3;
+  } else if (d.kind === 'rect') {
+    keep = d.w > 3 && d.h > 3;
+  }
+  if (keep) {
+    state.annotations.push(d);
+    refreshAnnotations();
+  } else {
+    renderOverlay();
+  }
+}
+
+buildPalette();
+drawLayer.addEventListener('pointerdown', onDrawDown);
+drawLayer.addEventListener('pointermove', onDrawMove);
+drawLayer.addEventListener('pointerup', onDrawUp);
+drawLayer.addEventListener('pointercancel', onDrawUp);
+textEditor.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitText();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    cancelText();
+  }
+});
+textEditor.addEventListener('blur', commitText);
+textEditor.addEventListener('input', () => {
+  const s = 22 * annotScale();
+  const ctx = annotCanvas.getContext('2d');
+  ctx.save();
+  ctx.font = `600 ${s}px ${TEXT_FONT}`;
+  const w = ctx.measureText(textEditor.value || ' ').width;
+  ctx.restore();
+  const layerW = drawLayer.getBoundingClientRect().width;
+  const kx = layerW / Math.max(state.baseCanvas.width, 1);
+  const left = parseFloat(textEditor.style.left) || 0;
+  textEditor.style.width = Math.min(Math.max(72, w * kx + 16), Math.max(72, layerW - left - 8)) + 'px';
+});
+document.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+document.querySelectorAll('[data-ink-btn]').forEach((b) => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  togglePalette(b);
+}));
+document.querySelectorAll('[data-undo]').forEach((b) => b.addEventListener('click', undoAnnotation));
+document.addEventListener('pointerdown', (e) => {
+  if (!paletteTrigger) return;
+  if (paletteEl.contains(e.target)) return;
+  if (e.target.closest && e.target.closest('[data-ink-btn]')) return;
+  closePalette();
+});
+window.addEventListener('scroll', closePalette, { passive: true });
+window.addEventListener('resize', closePalette);
 
 // ---- Copy / Save -----------------------------------------------------------
 
@@ -463,8 +895,27 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (e.key === 'Escape' && !modal.classList.contains('hidden') && !state.uploading) hideModal();
-  else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.altKey && modal.classList.contains('hidden')) {
+  if (e.key === 'Escape') {
+    if (paletteTrigger) closePalette();
+    else if (!modal.classList.contains('hidden') && !state.uploading) hideModal();
+    return;
+  }
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+  if (!modal.classList.contains('hidden')) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+    if (state.annotations.length) {
+      e.preventDefault();
+      undoAnnotation();
+    }
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const tool = TOOL_KEYS[e.key];
+  if (tool && state.baseCanvas && !state.uploading) {
+    e.preventDefault();
+    setTool(tool);
+  } else if (e.key === 'c' || e.key === 'C') {
     startCrop();
   }
 });

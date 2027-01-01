@@ -194,7 +194,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.12', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.13', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -245,7 +245,7 @@ async function runTheme(qaExt, port, theme) {
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
     const footerVersion = await popup.textContent('#appVersion');
-    check(/^v1\.1\.12 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
+    check(/^v1\.1\.13 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
 
     // ---- Key dialog layout inside the popup window ----
     await popup.click('#btnKey');
@@ -538,6 +538,199 @@ async function runTheme(qaExt, port, theme) {
       return { w: img.naturalWidth, h: img.naturalHeight };
     });
     check(restoredShot.w === natSize.w && restoredShot.h === natSize.h, `[${theme}] Reset crop restores the full screenshot`, `${restoredShot.w}×${restoredShot.h}`);
+
+    // ---- Annotations: tools, ink palette, export baking, undo, crop interplay ----
+    const INK_BLUE = [0x00, 0x64, 0xE0];
+    const layerBox = await resultPage.locator('#annotCanvas').boundingBox();
+    const layerNat = await resultPage.evaluate(() => {
+      const c = document.getElementById('annotCanvas');
+      return { w: c.width, h: c.height };
+    });
+    const kx = layerNat.w / layerBox.width;
+    const ky = layerNat.h / layerBox.height;
+    const imgRegion = (x1, y1, x2, y2) => ({
+      x: Math.round((x1 - layerBox.x) * kx),
+      y: Math.round((y1 - layerBox.y) * ky),
+      w: Math.max(1, Math.round((x2 - x1) * kx)),
+      h: Math.max(1, Math.round((y2 - y1) * ky)),
+    });
+    // Probe the annotation layer (and any canvas) for pixels painted in the ink colour.
+    const probeInk = (region, color = INK_BLUE, tol = 80) =>
+      resultPage.evaluate(({ region, color, tol }) => {
+        const c = document.getElementById('annotCanvas');
+        const x = Math.max(0, Math.floor(region.x));
+        const y = Math.max(0, Math.floor(region.y));
+        const w = Math.max(1, Math.min(c.width - x, Math.ceil(region.w)));
+        const h = Math.max(1, Math.min(c.height - y, Math.ceil(region.h)));
+        const data = c.getContext('2d').getImageData(x, y, w, h).data;
+        let hits = 0;
+        let alpha = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] > 0) alpha++;
+          if (data[i + 3] > 200 && Math.abs(data[i] - color[0]) + Math.abs(data[i + 1] - color[1]) + Math.abs(data[i + 2] - color[2]) <= tol) hits++;
+        }
+        return { hits, alpha, w: c.width, h: c.height };
+      }, { region, color, tol });
+
+    const railToolsReady = await resultPage.evaluate(() => {
+      const ids = ['railPen', 'railLine', 'railArrow', 'railRect', 'railText', 'railInk', 'btnPen', 'btnLine', 'btnArrow', 'btnRect', 'btnText', 'btnInk'];
+      const undoIds = ['railUndo', 'btnUndo'];
+      return ids.every((id) => { const el = document.getElementById(id); return el && !el.disabled; })
+        && undoIds.every((id) => { const el = document.getElementById(id); return el && el.disabled; });
+    });
+    check(railToolsReady, `[${theme}] toolbar and rail carry the annotation group enabled (Undo waits for a mark)`, String(railToolsReady));
+
+    // Ink palette: 8 inks, pick Blue so the mark contrasts with the red band.
+    await resultPage.click('#btnInk');
+    await resultPage.waitForSelector('#palette:not(.hidden)', { timeout: 3000 });
+    const swatchCount = await resultPage.locator('#palette .swatch').count();
+    await resultPage.screenshot({ path: path.join(OUT, `result-palette-${theme}.png`) });
+    await resultPage.click('#palette .swatch[data-ink="#0064E0"]');
+    const paletteClosed = await resultPage.evaluate(() => document.getElementById('palette').classList.contains('hidden'));
+    const inkDot = await resultPage.evaluate(() => getComputedStyle(document.querySelector('#btnInk [data-swatch-dot]')).backgroundColor);
+    check(swatchCount === 8 && paletteClosed && /0, 100, 224/.test(inkDot),
+      `[${theme}] ink palette offers 8 inks and applies the picked colour`, `swatches=${swatchCount} closed=${paletteClosed} dot=${inkDot}`);
+
+    // Rectangle over band 1.
+    const bx = layerBox.x;
+    const by = layerBox.y;
+    const r1 = { x: bx + 80, y: by + 60 };
+    const r2 = { x: bx + 320, y: by + 180 };
+    await resultPage.click('#btnRect');
+    await resultPage.mouse.move(r1.x, r1.y);
+    await resultPage.mouse.down();
+    await resultPage.mouse.move(r2.x, r2.y, { steps: 6 });
+    await resultPage.mouse.up();
+    await resultPage.waitForTimeout(100);
+    const rectProbe = imgRegion(r1.x - 6, r1.y - 6, r2.x + 6, r1.y + 6);
+    const rectInk = await probeInk(rectProbe);
+    const undoAfterRect = await resultPage.isEnabled('#btnUndo');
+    check(rectInk.hits > 20 && undoAfterRect, `[${theme}] rectangle tool draws in the picked ink on the overlay`, JSON.stringify(rectInk));
+
+    // Arrow over band 1, to the right of the rectangle.
+    const a1 = { x: bx + 420, y: by + 60 };
+    const a2 = { x: bx + 640, y: by + 180 };
+    await resultPage.click('#btnArrow');
+    await resultPage.mouse.move(a1.x, a1.y);
+    await resultPage.mouse.down();
+    await resultPage.mouse.move(a2.x, a2.y, { steps: 6 });
+    await resultPage.mouse.up();
+    await resultPage.waitForTimeout(100);
+    const arrowProbe = imgRegion(a1.x - 10, a1.y - 10, a2.x + 12, a2.y + 12);
+    const arrowInk = await probeInk(arrowProbe);
+    check(arrowInk.hits > 60, `[${theme}] arrow tool draws shaft and head on the overlay`, JSON.stringify(arrowInk));
+
+    // Text label: click to place a caret, type, commit on Enter.
+    const t1 = { x: bx + 90, y: by + 240 };
+    await resultPage.click('#btnText');
+    await resultPage.mouse.click(t1.x, t1.y);
+    await resultPage.waitForSelector('#textEditor:not(.hidden)', { timeout: 3000 });
+    const editorState = await resultPage.evaluate(() => {
+      const ed = document.getElementById('textEditor');
+      return { focused: document.activeElement === ed, color: getComputedStyle(ed).color };
+    });
+    if (!editorState.focused) await resultPage.click('#textEditor');
+    await resultPage.keyboard.type('Hello Yoink', { delay: 10 });
+    await resultPage.keyboard.press('Enter');
+    await resultPage.waitForTimeout(120);
+    const textProbe = imgRegion(t1.x - 4, t1.y - 4, t1.x + 220, t1.y + 44);
+    const textInk = await probeInk(textProbe);
+    const editorHidden = await resultPage.evaluate(() => document.getElementById('textEditor').classList.contains('hidden'));
+    check(editorState.focused && editorHidden && textInk.hits > 30,
+      `[${theme}] text tool places a caret, types and commits on Enter in the selected ink`,
+      `focused=${editorState.focused} closed=${editorHidden} ink=${JSON.stringify(textInk)}`);
+    await resultPage.screenshot({ path: path.join(OUT, `result-annotated-${theme}.png`) });
+
+    // Save PNG bakes the annotations into the exported pixels.
+    const [dlAnnotated] = await Promise.all([
+      resultPage.waitForEvent('download', { timeout: 15000 }),
+      resultPage.click('#btnSave'),
+    ]);
+    const annotPath = await dlAnnotated.path();
+    const annotB64 = fs.readFileSync(annotPath).toString('base64');
+    const exportedInk = await resultPage.evaluate(async ({ b64, probe }) => {
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + b64;
+      await img.decode();
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const x = Math.max(0, Math.floor(probe.x));
+      const y = Math.max(0, Math.floor(probe.y));
+      const w = Math.max(1, Math.min(c.width - x, Math.ceil(probe.w)));
+      const h = Math.max(1, Math.min(c.height - y, Math.ceil(probe.h)));
+      const data = ctx.getImageData(x, y, w, h).data;
+      let blue = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (Math.abs(data[i] - 0) + Math.abs(data[i + 1] - 0x64) + Math.abs(data[i + 2] - 0xe0) <= 80) blue++;
+      }
+      return { w: c.width, h: c.height, blue };
+    }, { b64: annotB64, probe: rectProbe });
+    check(exportedInk.w === layerNat.w && exportedInk.h === layerNat.h && exportedInk.blue > 20,
+      `[${theme}] Save PNG bakes annotations into the exported pixels`, JSON.stringify(exportedInk));
+
+    // Undo (button) removes the text; Ctrl+Z removes the arrow; the rectangle stays.
+    await resultPage.click('#btnUndo');
+    await resultPage.waitForTimeout(100);
+    const textAfterUndo = await probeInk(textProbe);
+    const rectAfterUndo = await probeInk(rectProbe);
+    check(textAfterUndo.hits === 0 && rectAfterUndo.hits > 20,
+      `[${theme}] Undo removes the last annotation only`, `text=${textAfterUndo.hits} rect=${rectAfterUndo.hits}`);
+    await resultPage.keyboard.press('Control+z');
+    await resultPage.waitForTimeout(100);
+    const arrowAfterUndo = await probeInk(arrowProbe);
+    const rectStill = await probeInk(rectProbe);
+    check(arrowAfterUndo.hits === 0 && rectStill.hits > 20,
+      `[${theme}] Ctrl+Z undoes the previous annotation`, `arrow=${arrowAfterUndo.hits} rect=${rectStill.hits}`);
+
+    // Tool shortcuts still select tools; 'c' still starts Crop and disables drawing.
+    await resultPage.keyboard.press('1');
+    const penActive = await resultPage.evaluate(() => document.getElementById('btnPen').getAttribute('aria-pressed') === 'true');
+    await resultPage.keyboard.press('1');
+    await resultPage.keyboard.press('4');
+    const rectActive = await resultPage.evaluate(() => document.getElementById('btnRect').getAttribute('aria-pressed') === 'true');
+    check(penActive && rectActive, `[${theme}] digit keys switch annotation tools`, `pen=${penActive} rect=${rectActive}`);
+    await resultPage.keyboard.press('c');
+    await resultPage.waitForSelector('#cropOverlay:not(.hidden)', { timeout: 5000 });
+    const drawDuringCrop = await resultPage.evaluate(() => ({
+      rectDisabled: document.getElementById('btnRect').disabled,
+      inkDisabled: document.getElementById('btnInk').disabled,
+      undoDisabled: document.getElementById('btnUndo').disabled,
+      layerActive: document.getElementById('drawLayer').classList.contains('active'),
+    }));
+    check(drawDuringCrop.rectDisabled && drawDuringCrop.inkDisabled && drawDuringCrop.undoDisabled && !drawDuringCrop.layerActive,
+      `[${theme}] drawing is disabled while the crop overlay is active`, JSON.stringify(drawDuringCrop));
+
+    // Crop a region that contains the rectangle: the annotation stays on the cropped result.
+    const c1 = { x: bx + 40, y: by + 30 };
+    const c2 = { x: bx + 380, y: by + 220 };
+    await resultPage.mouse.move(c1.x, c1.y);
+    await resultPage.mouse.down();
+    await resultPage.mouse.move(c2.x, c2.y, { steps: 6 });
+    await resultPage.mouse.up();
+    await resultPage.waitForTimeout(120);
+    await resultPage.click('#btnCropApply');
+    await resultPage.waitForTimeout(350);
+    const cropOffsetX = (r1.x - c1.x) * kx;
+    const cropOffsetY = (r1.y - c1.y) * ky;
+    const rectAfterCrop = {
+      x: Math.max(0, Math.round(cropOffsetX - 10)),
+      y: Math.max(0, Math.round(cropOffsetY - 10)),
+      w: Math.max(1, Math.round((r2.x - r1.x) * kx) + 20),
+      h: 20,
+    };
+    const croppedInk = await probeInk(rectAfterCrop);
+    const enabledAfterCrop = await resultPage.evaluate(() => !document.getElementById('btnRect').disabled && !document.getElementById('btnUndo').disabled);
+    check(croppedInk.hits > 20 && enabledAfterCrop,
+      `[${theme}] annotations stay applied on the cropped result and drawing re-enables`,
+      `hits=${croppedInk.hits} layer=${croppedInk.w}×${croppedInk.h} enabled=${enabledAfterCrop}`);
+    await resultPage.screenshot({ path: path.join(OUT, `result-annotated-cropped-${theme}.png`) });
+    await resultPage.click('#btnCropReset');
+    await resultPage.waitForTimeout(300);
+    const restoredAnnot = await probeInk(rectProbe);
+    check(restoredAnnot.hits > 20, `[${theme}] Reset crop restores the full image with its annotations`, `hits=${restoredAnnot.hits}`);
 
     // ---- Settings: the gear shows the saved key and can remove it ----
     await resultPage.click('#btnKey');

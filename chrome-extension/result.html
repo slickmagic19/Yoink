@@ -38,6 +38,8 @@
       border-radius: var(--radius-container); box-shadow: var(--shadow-high); z-index: 30;
     }
     .side-rail.show { display: flex; }
+    .side-rail { overflow-y: auto; max-height: calc(100vh - 24px); }
+    .side-rail .rail-sep { height: 1px; background: var(--border-emphasized); margin: 2px 4px; flex: none; }
     .side-rail .rail-btn {
       width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
       border-radius: var(--radius-element); border: 1px solid var(--border-control);
@@ -46,9 +48,33 @@
     .side-rail .rail-btn:hover { background: var(--muted); }
     .side-rail .rail-btn:disabled { opacity: 0.45; cursor: default; }
     .side-rail .rail-btn.rail-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .side-rail .rail-btn.tool-active { background: var(--accent-muted); border-color: var(--accent); color: var(--text-accent); }
     .side-rail .rail-btn svg { width: 18px; height: 18px; }
     .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .toolbar svg { width: 16px; height: 16px; }
+    .toolbar .tool-sep { width: 1px; height: 24px; background: var(--border-emphasized); flex: none; }
+    .tool-group { display: inline-flex; align-items: center; gap: 2px; }
+    .icon-btn.tool-btn { width: 32px; height: 32px; }
+    .icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .icon-btn.tool-btn.active,
+    .icon-btn.swatch-btn.open { background: var(--accent-muted); color: var(--text-accent); }
+    .swatch-dot {
+      display: block; width: 16px; height: 16px; border-radius: 50%;
+      border: 1px solid rgba(0, 0, 0, 0.22); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+    }
+    /* Ink palette: 2 rows of 4 inks, anchored next to the swatch button that opened it. */
+    .palette {
+      position: fixed; z-index: 70; display: grid; grid-template-columns: repeat(4, 30px); gap: 8px; padding: 8px;
+      background: var(--popover); border: 1px solid var(--border-emphasized);
+      border-radius: var(--radius-container); box-shadow: var(--shadow-high);
+    }
+    .palette .swatch {
+      width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+      border: none; border-radius: var(--radius-full); background: transparent; cursor: pointer;
+    }
+    .palette .swatch:hover { background: var(--muted); }
+    .palette .swatch .dot { width: 21px; height: 21px; border-radius: 50%; border: 1px solid rgba(0, 0, 0, 0.22); }
+    .palette .swatch.selected { box-shadow: 0 0 0 2px var(--text-accent); }
     main { flex: 1; padding: 20px; display: flex; justify-content: center; }
     .preview { max-width: 1040px; width: 100%; padding: 12px; background: var(--surface); }
     .preview img { display: block; width: 100%; height: auto; border-radius: var(--radius-inner); border: 1px solid var(--border); background: #fff; }
@@ -58,7 +84,19 @@
 
     /* ---- Crop mode ------------------------------------------------------ */
     .crop-stage { position: relative; }
-    .crop-overlay { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: crosshair; }
+    /* Annotation layer sits exactly over the screenshot's content box (the image
+       has a 1px border): 100% of this box maps to the image's pixel grid. */
+    .draw-layer { position: absolute; left: 1px; top: 1px; right: 1px; bottom: 1px; z-index: 2; pointer-events: none; }
+    .draw-layer.active { pointer-events: auto; cursor: crosshair; }
+    .draw-layer.text-mode { cursor: text; }
+    #annotCanvas { display: block; width: 100%; height: 100%; }
+    .text-editor {
+      position: absolute; margin: 0; padding: 0 4px; min-width: 56px;
+      border: 1px solid var(--accent); border-radius: var(--radius-inner);
+      background: rgba(10, 19, 23, 0.78); color: #fff; outline: none;
+      font-family: var(--font); font-weight: 600; line-height: 1.25;
+    }
+    .crop-overlay { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: crosshair; z-index: 3; }
     .crop-box {
       position: absolute; box-sizing: border-box;
       border: 1.5px solid var(--accent);
@@ -140,6 +178,30 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" /></svg>
         Upload to imgbb
       </button>
+      <span class="tool-sep" aria-hidden="true"></span>
+      <div class="tool-group" role="group" aria-label="Annotation tools">
+        <button id="btnPen" class="icon-btn tool-btn" data-tool="pen" type="button" disabled title="Pen (1)" aria-label="Pen" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4.5-1.1L19.6 7.8a2.1 2.1 0 0 0-3-3L5.5 15.9 4 20z" /><path d="M14.5 6.9l2.6 2.6" /></svg>
+        </button>
+        <button id="btnLine" class="icon-btn tool-btn" data-tool="line" type="button" disabled title="Line (2)" aria-label="Line" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5" /></svg>
+        </button>
+        <button id="btnArrow" class="icon-btn tool-btn" data-tool="arrow" type="button" disabled title="Arrow (3)" aria-label="Arrow" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5" /><path d="M11 5h8v8" /></svg>
+        </button>
+        <button id="btnRect" class="icon-btn tool-btn" data-tool="rect" type="button" disabled title="Rectangle (4)" aria-label="Rectangle" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="2" /></svg>
+        </button>
+        <button id="btnText" class="icon-btn tool-btn" data-tool="text" type="button" disabled title="Text (5)" aria-label="Text" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7V4h14v3" /><path d="M12 4v16" /><path d="M9 20h6" /></svg>
+        </button>
+        <button id="btnInk" class="icon-btn swatch-btn" data-ink-btn type="button" disabled title="Ink colour" aria-label="Ink colour" aria-haspopup="true" aria-expanded="false">
+          <span class="swatch-dot" data-swatch-dot></span>
+        </button>
+        <button id="btnUndo" class="icon-btn tool-btn" data-undo type="button" disabled title="Undo (Ctrl+Z)" aria-label="Undo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5" /><path d="M4 9h10a5 5 0 0 1 0 10h-3" /></svg>
+        </button>
+      </div>
       <button id="btnKey" class="icon-btn" title="imgbb API key" aria-label="imgbb API key">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3" />
@@ -165,6 +227,28 @@
     <button id="railUpload" class="rail-btn rail-primary" type="button" disabled title="Upload to imgbb and copy the link" aria-label="Upload to imgbb">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14" /></svg>
     </button>
+    <span class="rail-sep" aria-hidden="true"></span>
+    <button id="railPen" class="rail-btn" data-tool="pen" type="button" disabled title="Pen (1)" aria-label="Pen" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4.5-1.1L19.6 7.8a2.1 2.1 0 0 0-3-3L5.5 15.9 4 20z" /><path d="M14.5 6.9l2.6 2.6" /></svg>
+    </button>
+    <button id="railLine" class="rail-btn" data-tool="line" type="button" disabled title="Line (2)" aria-label="Line" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5" /></svg>
+    </button>
+    <button id="railArrow" class="rail-btn" data-tool="arrow" type="button" disabled title="Arrow (3)" aria-label="Arrow" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19L19 5" /><path d="M11 5h8v8" /></svg>
+    </button>
+    <button id="railRect" class="rail-btn" data-tool="rect" type="button" disabled title="Rectangle (4)" aria-label="Rectangle" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="2" /></svg>
+    </button>
+    <button id="railText" class="rail-btn" data-tool="text" type="button" disabled title="Text (5)" aria-label="Text" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7V4h14v3" /><path d="M12 4v16" /><path d="M9 20h6" /></svg>
+    </button>
+    <button id="railInk" class="rail-btn" data-ink-btn type="button" disabled title="Ink colour" aria-label="Ink colour" aria-haspopup="true" aria-expanded="false">
+      <span class="swatch-dot" data-swatch-dot></span>
+    </button>
+    <button id="railUndo" class="rail-btn" data-undo type="button" disabled title="Undo (Ctrl+Z)" aria-label="Undo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5" /><path d="M4 9h10a5 5 0 0 1 0 10h-3" /></svg>
+    </button>
   </nav>
 
   <main>
@@ -179,6 +263,10 @@
     <div id="previewWrap" class="preview card hidden">
       <div id="cropStage" class="crop-stage">
         <img id="shot" alt="Full-page screenshot" draggable="false" />
+        <div id="drawLayer" class="draw-layer">
+          <canvas id="annotCanvas" aria-label="Annotations"></canvas>
+          <input id="textEditor" class="text-editor hidden" type="text" autocomplete="off" spellcheck="false" aria-label="Annotation text" />
+        </div>
         <div id="cropOverlay" class="crop-overlay hidden">
           <div id="cropBox" class="crop-box">
             <span class="crop-badge" id="cropBadge">0 × 0 px</span>
@@ -206,6 +294,8 @@
       </div>
     </div>
   </main>
+
+  <div id="palette" class="palette hidden" role="group" aria-label="Ink colour"></div>
 
   <div id="modal" class="modal-backdrop hidden">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
