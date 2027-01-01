@@ -21,6 +21,7 @@ const progressFill = $('progressFill');
 const progressDetail = $('progressDetail');
 const errorText = $('errorText');
 const keyStatus = $('keyStatus');
+const appVersion = $('appVersion');
 
 let busy = false;
 let lastMode = 'full';
@@ -141,6 +142,8 @@ $('btnKey').addEventListener('click', () => {
 });
 
 refreshKeyStatus();
+// The footer version always matches the shipped manifest — never hardcoded.
+appVersion.textContent = `v${chrome.runtime.getManifest().version} · Yoink`;
 
 // ---- Self-update ----------------------------------------------------------
 // Chrome never updates an unpacked extension on its own, so the popup checks
