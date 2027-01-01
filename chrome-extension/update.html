@@ -53,8 +53,9 @@
         <span class="pill" id="latestPill">v0.0.0</span>
       </div>
       <p>
-        The first update asks you to pick the folder this extension is loaded from — Chrome remembers it after that.
-        Yoink then downloads the release, writes the files into that folder and reloads itself.
+        Chrome only lets an extension rewrite its own files after you allow one folder, so the first update asks for
+        <strong>the folder you loaded Yoink from</strong> — the unzipped <code>Yoink-FullPage-Chrome</code> folder that
+        contains <code>manifest.json</code>. Chrome remembers it; later updates need no picker.
       </p>
     </div>
 

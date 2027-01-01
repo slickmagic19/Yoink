@@ -53,7 +53,7 @@ $('btnGo').addEventListener('click', async () => {
   try {
     let handle = await loadDirHandle();
     if (!handle) {
-      $('busyText').textContent = 'Pick the folder this extension is loaded from…';
+      $('busyText').textContent = 'Pick the folder you loaded Yoink from (the one with manifest.json)…';
       handle = await pickExtensionFolder();
     } else if (!(await ensureWritePermission(handle))) {
       throw new Error('Chrome needs permission to write into the linked folder.');
