@@ -3,13 +3,7 @@
 
 import { stitchCapture } from './capture.js';
 import { getStoredKey, openKeyDialog } from './keydialog.js';
-import {
-  applyUpdate,
-  checkForUpdateThrottled,
-  ensureWritePermission,
-  loadDirHandle,
-  pickExtensionFolder,
-} from './updater.js';
+import { checkForUpdateThrottled } from './updater.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -172,25 +166,11 @@ async function refreshUpdate() {
 }
 
 btnUpdate.addEventListener('click', async () => {
-  if (!pendingUpdate || btnUpdate.disabled) return;
-  btnUpdate.disabled = true;
-  updateText.textContent = 'Updating…';
-  try {
-    let handle = await loadDirHandle();
-    if (!handle) {
-      handle = await pickExtensionFolder();
-    } else if (!(await ensureWritePermission(handle))) {
-      updateText.textContent = 'Allow folder access, then click Update again';
-      btnUpdate.disabled = false;
-      return;
-    }
-    const files = await applyUpdate(pendingUpdate, handle);
-    updateText.textContent = `Updated ${files} files — reloading…`;
-    setTimeout(() => chrome.runtime.reload(), 700);
-  } catch (err) {
-    updateText.textContent = 'Update failed: ' + (err && err.message ? err.message : err);
-    btnUpdate.disabled = false;
-  }
+  if (!pendingUpdate) return;
+  // The update itself runs in a tab: Chrome closes a popup as soon as the
+  // folder picker takes focus, which aborted showDirectoryPicker.
+  await chrome.tabs.create({ url: chrome.runtime.getURL('update.html') });
+  window.close();
 });
 
 refreshUpdate();

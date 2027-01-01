@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Yoink — Update</title>
+  <link rel="stylesheet" href="theme.css" />
+  <style>
+    body {
+      min-height: 100vh; margin: 0; display: flex; align-items: center; justify-content: center;
+      background: var(--body); padding: 24px; box-sizing: border-box;
+    }
+    .card {
+      width: 100%; max-width: 460px; background: var(--surface);
+      border: 1px solid var(--border-emphasized); border-radius: var(--radius-container);
+      box-shadow: var(--shadow-high); padding: 24px;
+    }
+    header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+    .logo {
+      width: 36px; height: 36px; border-radius: var(--radius-element); background: var(--accent);
+      display: flex; align-items: center; justify-content: center; flex: none; color: #fff;
+    }
+    .logo svg { width: 20px; height: 20px; }
+    h1 { font-size: 20px; margin: 0; line-height: 1.25; }
+    p { margin: 0 0 12px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+    .versions { display: flex; align-items: center; gap: 8px; margin: 14px 0 18px; font-size: 13px; font-weight: 600; }
+    .step { color: var(--text-secondary); }
+    .hint { font-size: 12px; color: var(--text-secondary); }
+    .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+    .spinner { display: inline-block; width: 14px; height: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <header>
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" />
+          <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+        </svg>
+      </div>
+      <h1 id="title">Checking for updates…</h1>
+    </header>
+
+    <div id="checking">
+      <p>Asking GitHub for the newest Yoink extension build.</p>
+    </div>
+
+    <div id="available" class="hidden">
+      <div class="versions">
+        <span class="pill" id="currentPill">v0.0.0</span>
+        <span class="step">→</span>
+        <span class="pill" id="latestPill">v0.0.0</span>
+      </div>
+      <p>
+        The first update asks you to pick the folder this extension is loaded from — Chrome remembers it after that.
+        Yoink then downloads the release, writes the files into that folder and reloads itself.
+      </p>
+    </div>
+
+    <div id="busy" class="hidden">
+      <p id="busyText">Updating…</p>
+    </div>
+
+    <div id="uptodate" class="hidden">
+      <p id="uptodateText">You're on the newest build.</p>
+    </div>
+
+    <div id="failed" class="hidden">
+      <p id="failedText" style="color: var(--error-text)"></p>
+    </div>
+
+    <div class="actions">
+      <button id="btnLater" class="btn btn-secondary" type="button">Close</button>
+      <button id="btnGo" class="btn btn-primary hidden" type="button">Update now</button>
+    </div>
+  </div>
+  <script type="module" src="update.js"></script>
+</body>
+</html>

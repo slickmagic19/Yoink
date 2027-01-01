@@ -149,7 +149,7 @@ function chromeExe() {
 
 function makeQaCopy() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yoink-ext-qa-'));
-  const items = ['manifest.json', 'background.js', 'content.js', 'capture.js', 'keydialog.js', 'popup.html', 'popup.js', 'result.html', 'result.js', 'theme.css', 'updater.js', 'icons'];
+  const items = ['manifest.json', 'background.js', 'content.js', 'capture.js', 'keydialog.js', 'popup.html', 'popup.js', 'result.html', 'result.js', 'theme.css', 'updater.js', 'update.html', 'update.js', 'icons'];
   for (const item of items) fs.cpSync(path.join(EXT, item), path.join(dir, item), { recursive: true });
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   manifest.host_permissions = [...manifest.host_permissions, '<all_urls>'];
@@ -194,7 +194,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.8', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.9', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -238,13 +238,13 @@ async function runTheme(qaExt, port, theme) {
     const testPage = await context.newPage();
     await testPage.goto(`http://127.0.0.1:${port}/test.html`, { waitUntil: 'load' });
 
-    const popup = await context.newPage();
+    let popup = await context.newPage();
     await popup.goto(`chrome-extension://${extId}/popup.html`);
     await popup.setViewportSize({ width: 328, height: 270 });
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
     const footerVersion = await popup.textContent('#appVersion');
-    check(/^v1\.1\.8 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
+    check(/^v1\.1\.9 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
 
     // ---- Key dialog layout inside the popup window ----
     await popup.click('#btnKey');
@@ -278,7 +278,18 @@ async function runTheme(qaExt, port, theme) {
     const updateLabel = updateVisible ? await popup.textContent('#updateText') : '';
     check(updateVisible && /v9\.9\.9/.test(updateLabel || ''), `[${theme}] update banner offers the newer release`, updateLabel);
     await popup.screenshot({ path: path.join(OUT, `popup-update-${theme}.png`) });
-    // Back to a quiet state so the capture flow below starts clean.
+    const [updatePage] = await Promise.all([context.waitForEvent('page', { timeout: 15000 }), popup.click('#btnUpdate')]);
+    await updatePage.waitForLoadState('domcontentloaded');
+    await updatePage.waitForFunction(() => document.getElementById('title').textContent !== 'Checking for updates…', null, { timeout: 8000 });
+    const updateTitle = await updatePage.textContent('#title');
+    const goVisible = await updatePage.isVisible('#btnGo');
+    check(/is available/.test(updateTitle || '') && goVisible, `[${theme}] Update opens the update page with the newer build`, updateTitle);
+    await updatePage.close();
+    // The popup closed itself when it opened the update tab — reopen one and
+    // reset the feed override so the capture flow below starts clean.
+    popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extId}/popup.html`);
+    await popup.setViewportSize({ width: 328, height: 270 });
     await popup.evaluate(async () => {
       await chrome.storage.local.remove(['yoinkUpdateFeed', 'yoinkUpdateState']);
     });
