@@ -156,7 +156,9 @@ let pendingUpdate = null;
 
 async function refreshUpdate() {
   try {
-    const latest = await checkForUpdateThrottled();
+    // Always ask on popup open: a cached "no update" would hide a release
+    // published minutes later for the whole cache window.
+    const latest = await checkForUpdateThrottled({ force: true });
     pendingUpdate = latest || null;
     if (latest) {
       updateText.textContent = `Update v${latest.version} is available`;
