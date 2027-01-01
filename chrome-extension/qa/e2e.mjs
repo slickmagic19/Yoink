@@ -194,13 +194,14 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.10', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.11', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
     check(
-      JSON.stringify(manifest.host_permissions) === JSON.stringify(['https://api.imgbb.com/*', 'https://github.com/*']),
-      'shipped host permissions limited to imgbb + github (update check)',
+      JSON.stringify(manifest.host_permissions) ===
+        JSON.stringify(['https://api.imgbb.com/*', 'https://github.com/*', 'https://*.githubusercontent.com/*']),
+      'shipped host permissions limited to imgbb + github (update check + release download)',
       JSON.stringify(manifest.host_permissions),
     );
     check(manifest.background?.service_worker === 'background.js', 'background service worker registered');
@@ -244,7 +245,7 @@ async function runTheme(qaExt, port, theme) {
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
     const footerVersion = await popup.textContent('#appVersion');
-    check(/^v1\.1\.10 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
+    check(/^v1\.1\.11 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
 
     // ---- Key dialog layout inside the popup window ----
     await popup.click('#btnKey');

@@ -68,8 +68,9 @@ $('btnGo').addEventListener('click', async () => {
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     $('title').textContent = 'Update failed';
-    $('failedText').textContent =
-      /abort/i.test(message) ? 'Folder selection was cancelled.' : message;
+    $('failedText').textContent = /abort/i.test(message)
+      ? 'Folder selection was cancelled.'
+      : `${message} — you can still grab the zip from ${latest.pageUrl}`;
     show('failed');
     $('btnGo').disabled = false;
     $('btnGo').classList.remove('hidden');
