@@ -1,6 +1,6 @@
 [package]
 name = "yoink"
-version = "1.2.13"
+version = "1.2.14"
 edition = "2021"
 description = "Yoink — a fast, Lightshot-style screenshot tool for Windows"
 license = "MIT"

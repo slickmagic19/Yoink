@@ -4,8 +4,8 @@
   if (window.__yoinkInjected) return;
   window.__yoinkInjected = true;
 
-  /** @type {HTMLElement[]} */
-  let hiddenFixed = [];
+  /** @type {{el: HTMLElement, style: string | null}[]} */
+  let frozen = [];
 
   const settle = () =>
     new Promise((resolve) => {
@@ -40,28 +40,51 @@
       return true;
     }
 
-    if (msg.type === 'yoink-hide-sticky') {
-      for (const el of document.querySelectorAll('*')) {
-        let pos = '';
+    // GoFullPage-style: instead of hiding fixed/sticky elements (which the site
+    // can put back on scroll), freeze them where they are in the document once,
+    // before any tile is taken. Fixed bars become absolutely positioned at their
+    // first-screen spot, sticky ones stop sticking, so the header appears at the
+    // top of the screenshot exactly once — not again in the middle of the page.
+    if (msg.type === 'yoink-freeze-fixed') {
+      frozen = [];
+      for (const el of document.querySelectorAll('body *')) {
+        if (el.closest('[data-yoink-frozen]')) continue;
+        let cs;
         try {
-          pos = getComputedStyle(el).position;
+          cs = getComputedStyle(el);
         } catch {
           continue;
         }
-        if (pos === 'fixed' || pos === 'sticky') {
-          if (el.offsetWidth > 0 && el.offsetHeight > 0) {
-            el.style.setProperty('visibility', 'hidden', 'important');
-            hiddenFixed.push(el);
-          }
+        if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+        if (el.offsetWidth <= 0 || el.offsetHeight <= 0) continue;
+        const r = el.getBoundingClientRect();
+        frozen.push({ el, style: el.getAttribute('style') });
+        el.setAttribute('data-yoink-frozen', '1');
+        if (cs.position === 'fixed') {
+          el.style.setProperty('position', 'absolute', 'important');
+          el.style.setProperty('top', `${Math.round(r.top + window.scrollY)}px`, 'important');
+          el.style.setProperty('left', `${Math.round(r.left + window.scrollX)}px`, 'important');
+          el.style.setProperty('right', 'auto', 'important');
+          el.style.setProperty('bottom', 'auto', 'important');
+          el.style.setProperty('width', `${Math.round(r.width)}px`, 'important');
+        } else {
+          // Sticky: keep it in flow, just stop it following the scroll.
+          el.style.setProperty('position', 'relative', 'important');
+          el.style.setProperty('top', 'auto', 'important');
+          el.style.setProperty('bottom', 'auto', 'important');
         }
       }
-      sendResponse({ hidden: hiddenFixed.length });
+      sendResponse({ frozen: frozen.length });
       return;
     }
 
     if (msg.type === 'yoink-restore') {
-      for (const el of hiddenFixed) el.style.removeProperty('visibility');
-      hiddenFixed = [];
+      for (const { el, style } of frozen) {
+        el.removeAttribute('data-yoink-frozen');
+        if (style === null) el.removeAttribute('style');
+        else el.setAttribute('style', style);
+      }
+      frozen = [];
       if (msg.originalScroll) {
         window.scrollTo(msg.originalScroll.x, msg.originalScroll.y);
       }

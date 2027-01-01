@@ -177,7 +177,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.2', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.3', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -223,6 +223,28 @@ async function runTheme(qaExt, port, theme) {
     await popup.setViewportSize({ width: 328, height: 270 });
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
+
+    // ---- Key dialog layout inside the popup window ----
+    await popup.click('#btnKey');
+    await popup.waitForSelector('#keyInput', { timeout: 5000 });
+    await popup.waitForTimeout(200);
+    await popup.screenshot({ path: path.join(OUT, `popup-keydialog-${theme}.png`), fullPage: true });
+    const keyLayout = await popup.evaluate(() => {
+      const wrap = document.querySelector('.input-wrap').getBoundingClientRect();
+      const input = document.getElementById('keyInput').getBoundingClientRect();
+      const show = document.getElementById('keyShow').getBoundingClientRect();
+      const modal = document.querySelector('.modal').getBoundingClientRect();
+      return {
+        overlap: input.right > show.left + 0.5,
+        insideWrap: input.left >= wrap.left - 0.5 && show.right <= wrap.right + 0.5,
+        modalInside: modal.left >= -0.5 && modal.right <= window.innerWidth + 0.5,
+        scrollable: modal.top >= 0,
+      };
+    });
+    check(!keyLayout.overlap && keyLayout.insideWrap, `[${theme}] popup key dialog: input and Show never overlap`, JSON.stringify(keyLayout));
+    check(keyLayout.modalInside && keyLayout.scrollable, `[${theme}] popup key dialog fits the popup window`, JSON.stringify(keyLayout));
+    await popup.keyboard.press('Escape');
+    await popup.waitForTimeout(150);
 
     // Point the upload at the local mock imgbb endpoint (QA override).
     await popup.evaluate(async (endpoint) => {

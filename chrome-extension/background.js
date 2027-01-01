@@ -86,6 +86,12 @@ async function captureTab({ tabId, windowId, mode }) {
 
   const tiles = [];
   try {
+    if (full && positions.length > 1) {
+      // Freeze fixed/sticky chrome before the first tile so it is captured once,
+      // at its real place, and never repeats down the stitched page.
+      await chrome.tabs.sendMessage(tabId, { type: 'yoink-freeze-fixed' }).catch(() => {});
+      await sleep(60);
+    }
     for (let i = 0; i < positions.length; i++) {
       if (token.cancelled) throw cancelError();
       const y = positions[i];
@@ -93,11 +99,6 @@ async function captureTab({ tabId, windowId, mode }) {
         await chrome.tabs.sendMessage(tabId, { type: 'yoink-scroll', y });
       }
       await sleep(i === 0 ? 260 : 240);
-      if (full && i === 1) {
-        // Hide fixed/sticky headers after the top tile so they don't repeat.
-        await chrome.tabs.sendMessage(tabId, { type: 'yoink-hide-sticky' }).catch(() => {});
-        await sleep(90);
-      }
       const dataUrl = await captureVisibleWithRetry(windowId);
       tiles.push({ y, dataUrl });
       broadcast({

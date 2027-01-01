@@ -262,6 +262,9 @@ pub struct YoinkApp {
     open_update_on_start: bool,
     /// `--settings-dialog`: open the settings window on the first pass.
     open_settings_on_start: bool,
+    /// True only when Yoink itself asked to close (tray Quit / update restart),
+    /// so a closed dialog never ends the tray process.
+    allow_close: bool,
     /// Registry-backed state of "Launch Yoink when Windows starts".
     startup_on: bool,
     startup_error: Option<String>,
@@ -353,6 +356,7 @@ impl YoinkApp {
             pending_show: false,
             open_update_on_start: open_update_dialog,
             open_settings_on_start: open_settings_dialog,
+            allow_close: false,
             startup_on: false,
             startup_error: None,
             recording_hotkey: false,
@@ -2837,7 +2841,10 @@ impl YoinkApp {
                         self.start_update_check(ctx, true);
                     }
                 }
-                MENU_QUIT => ctx.send_viewport_cmd(ViewportCommand::Close),
+                MENU_QUIT => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
                 _ => {}
             }
         }
@@ -4189,6 +4196,17 @@ impl eframe::App for YoinkApp {
     /// events, upload progress and timers keep working from the tray).
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_hooks(ctx);
+        // The X button on a dialog window (or Alt+F4) must only close that
+        // dialog: Yoink lives in the tray and quit from its own menu.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.update_dialog = false;
+            self.settings_open = false;
+            if self.capture.is_some() {
+                self.close_overlay(ctx);
+            }
+            self.hide_dialog_window(ctx);
+        }
         if std::mem::take(&mut self.open_update_on_start) {
             self.update_dialog = true;
             self.open_dialog_window(ctx, Vec2::new(520.0, 340.0), "Software update");
@@ -4243,6 +4261,7 @@ impl eframe::App for YoinkApp {
         }
         if let Some(at) = self.update_exit_at {
             if Instant::now() >= at {
+                self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
                 ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));

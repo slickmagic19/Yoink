@@ -273,20 +273,24 @@ input {
   inset: 0;
   background: rgba(5, 15, 25, 0.55);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: 24px;
+  padding: 12px;
+  overflow-y: auto;
   z-index: 50;
 }
 
 .modal {
   width: 100%;
   max-width: 420px;
+  /* margin:auto centers the dialog when it fits and keeps the top reachable
+     (scrollable) when it is taller than a popup window. */
+  margin: auto;
   background: var(--surface);
   border: 1px solid var(--border-emphasized);
   border-radius: var(--radius-container);
   box-shadow: var(--shadow-high);
-  padding: 20px;
+  padding: 18px;
 }
 
 .modal h2 {
@@ -311,18 +315,26 @@ input {
 .input-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   border: 1px solid var(--border-control);
   border-radius: var(--radius-element);
   background: var(--body);
   padding: 0 10px;
+  min-width: 0;
+}
+/* The Show toggle sits beside the field, never on top of it. */
+.input-wrap > .link,
+.input-wrap > button {
+  flex: none;
+  white-space: nowrap;
 }
 .input-wrap:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-muted);
 }
 .input {
-  flex: 1;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   height: 36px;
   border: none;
@@ -345,7 +357,8 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 10px;
   margin-top: 18px;
 }
 .modal-actions .left {
@@ -353,6 +366,7 @@ input {
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
+  min-width: 0;
 }
 .modal-actions .right {
   display: flex;
