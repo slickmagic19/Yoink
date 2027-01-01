@@ -16,6 +16,12 @@
     .logo { width: 32px; height: 32px; border-radius: var(--radius-element); background: var(--accent); display: flex; align-items: center; justify-content: center; flex: none; }
     .logo svg { width: 18px; height: 18px; color: #fff; }
     .brand { font-size: 17px; font-weight: 700; line-height: 1.2; }
+    /* The source line never widens the header: a long title truncates with an
+       ellipsis so the pills and toolbar keep their place. */
+    .brand-text { min-width: 0; max-width: 300px; }
+    .brand-text .source {
+      display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
     .meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .pill {
       display: inline-flex; align-items: center; height: 24px; padding: 0 10px;
@@ -89,9 +95,9 @@
         <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
       </svg>
     </div>
-    <div>
+    <div class="brand-text">
       <div class="brand">Yoink</div>
-      <div class="small muted" id="sourceLine">Screenshot</div>
+      <div class="small muted source" id="sourceLine">Screenshot</div>
     </div>
     <div class="meta">
       <span class="pill" id="sizePill">…</span>

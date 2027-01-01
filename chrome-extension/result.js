@@ -75,7 +75,9 @@ async function init() {
     pill.textContent = `Scaled ${Math.round(result.scale * 100)}% to fit canvas limits`;
     pill.classList.remove('hidden');
   }
-  $('sourceLine').textContent = result.title || result.url || 'Screenshot';
+  const sourceLine = $('sourceLine');
+  sourceLine.textContent = result.title || result.url || 'Screenshot';
+  sourceLine.title = result.url || result.title || '';
   document.title = `Yoink — ${result.title || 'Screenshot'}`;
 
   try {

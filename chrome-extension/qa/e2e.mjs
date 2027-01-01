@@ -194,7 +194,7 @@ async function verifyShippedManifest() {
   try {
     const { context, sw } = env;
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.7', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
+    check(manifest.name === 'Yoink — Full Page Screenshot' && manifest.version === '1.1.8', 'shipped manifest name/version', `${manifest.name} ${manifest.version}`);
     check(manifest.manifest_version === 3, 'shipped manifest is MV3');
     check(JSON.stringify(manifest.permissions) === JSON.stringify(['activeTab', 'scripting', 'storage']),
       'shipped permissions are minimal', JSON.stringify(manifest.permissions));
@@ -244,7 +244,7 @@ async function runTheme(qaExt, port, theme) {
     await popup.waitForTimeout(250);
     await popup.screenshot({ path: path.join(OUT, `popup-${theme}.png`) });
     const footerVersion = await popup.textContent('#appVersion');
-    check(/^v1\.1\.7 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
+    check(/^v1\.1\.8 · Yoink$/.test(footerVersion || ''), `[${theme}] popup footer shows the real manifest version`, footerVersion);
 
     // ---- Key dialog layout inside the popup window ----
     await popup.click('#btnKey');
@@ -372,6 +372,27 @@ async function runTheme(qaExt, port, theme) {
 
     await resultPage.waitForTimeout(200);
     await resultPage.screenshot({ path: path.join(OUT, `result-${theme}.png`) });
+
+    // A long page title must truncate, never widen the header.
+    const trunc = await resultPage.evaluate(() => {
+      const el = document.getElementById('sourceLine');
+      const bar = document.querySelector('.topbar');
+      const before = bar.getBoundingClientRect().height;
+      el.textContent =
+        'A really long page title that keeps going and going to make sure the header stays put — rentalmia.com';
+      const after = bar.getBoundingClientRect().height;
+      return {
+        before,
+        after,
+        clipped: el.scrollWidth > el.clientWidth + 1,
+        ellipsis: getComputedStyle(el).textOverflow,
+      };
+    });
+    check(
+      Math.abs(trunc.before - trunc.after) < 1 && trunc.clipped && trunc.ellipsis === 'ellipsis',
+      `[${theme}] long title truncates without shifting the header`,
+      JSON.stringify(trunc),
+    );
 
     // Copy image → clipboard holds a PNG.
     await resultPage.click('#btnCopy');
